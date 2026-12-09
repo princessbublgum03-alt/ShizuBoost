@@ -28,6 +28,8 @@ jobs:
           set -euo pipefail
           test -f ShizuBoost-GitHub-Actions-Fixed.zip
           unzip -o ShizuBoost-GitHub-Actions-Fixed.zip -d . -x '.github/workflows/build-apk.yml'
+          # HTML/CSS contains sequences such as \"#000000 which terminate Rust r# raw strings.
+          sed -i 's/r#\"/r####\"/g; s/\"#;/\"####;/g' rust-core/src/webui.rs
           test -f rust-core/Cargo.toml
           test -f app/build.gradle.kts
 
