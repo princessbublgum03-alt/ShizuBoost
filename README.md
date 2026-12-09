@@ -4,7 +4,7 @@
 
 **A quieter way to take control.**
 
-An Android utility powered by Shizuku and Rust.
+An Android performance daemon for Snapdragon and MediaTek devices.
 
 <br />
 
@@ -25,18 +25,46 @@ An Android utility powered by Shizuku and Rust.
 
 ## The control layer
 
-ShizuBoost keeps daemon controls and configuration in one focused Android interface.
+ShizuBoost combines per-app game profiles, Android GameManager controls, graphics hints and background process management in one Shizuku-powered daemon.
 
-- **Daemon** — start, stop, and check its running state.
-- **Configuration** — read and save your setup.
-- **Game list** — manage the list used by the service.
-- **Logs** — inspect daemon output when something needs attention.
+- **Game profiles** — switch between Gaming, Balanced and Powersaver behavior based on the active app.
+- **GameManager** — apply Android performance mode and per-game FPS / resolution-scale interventions where the OS supports them.
+- **Background control** — optionally suspend selected background apps during gameplay, then restore them afterwards.
+- **Telemetry** — inspect SoC, CPU-cluster topology, thermal state, battery temperature and GPU load when exposed by the device.
+- **Live controls** — edit configuration and inspect daemon logs from the app.
 
-## Built around Shizuku
+## Silicon-aware graphics
 
-ShizuBoost uses Shizuku for privileged operations and a Rust-powered core for its daemon.
+ShizuBoost detects the SoC vendor and selects graphics hints accordingly. These are Android graphics / driver configuration hints, not CPU or GPU overclocking.
 
-**Requirements**
+**Qualcomm Snapdragon · Adreno**
+- Selects the **Skia Vulkan (skiavk)** HWUI renderer by default.
+- Enables the **UBWC** gralloc hint (debug.gralloc.enable_fb_ubwc) for supported Qualcomm graphics stacks.
+- Can register configured gaming apps in Android's **Updatable Production Game Driver** opt-in list before launch.
+- Optional aggressive mode sets EGL swap interval to 0 for Adreno. This is disabled by default and may increase power use or cause visual issues on some devices.
+
+**MediaTek · Mali / Immortalis**
+- Detects Dimensity flagship tiers (8xxx / 9xxx) and selects **Skia Vulkan** for them.
+- Selects **Skia OpenGL (skiagl)** for mainstream MediaTek platforms by default.
+- Enables the HWUI buffer-age hint (debug.hwui.use_buffer_age).
+
+**Renderer override**
+
+Set renderer to auto, skiavk, skiagl or keep. auto uses the vendor rules above; keep leaves the existing renderer unchanged. Startup graphics hints are applied for subsequent app launches.
+
+## Performance & thermal policy
+
+- **PowerHAL** — requests Android fixed-performance mode during Gaming profiles when supported; Lite Mode skips this request.
+- **Thermal guard** — backs off fixed-performance mode at the configured thermal level or battery-temperature cutoff, and restores it after cooling.
+- **Refresh rate** — requests the device's high refresh-rate mode when enabled.
+- **Touch response** — optionally adjusts the long-press timeout while a game profile is active.
+- **GameManager interventions** — per-app FPS caps and resolution downscaling can be configured where Android supports them.
+- **Background workload** — can cancel background ART dexopt jobs and idle configured background packages during gameplay.
+
+These controls depend on Android version, vendor firmware and device permissions. Unsupported vendor features are skipped; actual FPS and temperature results are device- and game-dependent.
+
+## Requirements
+
 - Android 13 or newer
 - ARM64 device
 - Shizuku installed and running
