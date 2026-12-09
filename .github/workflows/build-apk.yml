@@ -28,24 +28,46 @@ jobs:
           set -euo pipefail
           test -f ShizuBoost-GitHub-Actions-Fixed.zip
           unzip -o ShizuBoost-GitHub-Actions-Fixed.zip -d . -x '.github/workflows/build-apk.yml'
-          # Only the three HTML/manifest constants need a wider Rust raw-string delimiter.
+          # Fix Rust raw-string delimiters around embedded HTML/CSS.
           python3 - <<'PY'
           from pathlib import Path
           path = Path("rust-core/src/webui.rs")
           lines = path.read_text().splitlines(keepends=True)
           names = ("MANIFEST_JSON", "APP_ICON_SVG", "DASHBOARD_HTML")
           inside = False
+          found = set()
           for i, line in enumerate(lines):
-              if any(line.startswith(f"const {name}: &str = r#\"") for name in names):
-                  lines[i] = line.replace('r#"', 'r####"', 1)
-                  inside = True
-              elif inside and line.rstrip().endswith('"#;'):
-                  pos = lines[i].rfind('"#;')
-                  lines[i] = lines[i][:pos] + '"####;' + lines[i][pos + 3:]
-                  inside = False
-          if inside or not all(any(f"const {name}:" in line for line in lines) for name in names):
-              raise SystemExit("Failed to patch Rust raw-string delimiters")
+              for name in names:
+                  if line.startswith(f"const {name}: &str = r#\""):
+                      lines[i] = line.replace('r#"', 'r####"', 1)
+                      inside = True
+                      found.add(name)
+                      break
+              else:
+                  if inside and line.rstrip().endswith('"#;'):
+                      pos = lines[i].rfind('"#;')
+                      lines[i] = lines[i][:pos] + '"####;' + lines[i][pos + 3:]
+                      inside = False
+          if inside or found != set(names):
+              raise SystemExit(f"Failed to patch Rust raw strings: found {found}")
           path.write_text("".join(lines))
+
+          # AIDL requires explicit transaction IDs on every method once one is assigned.
+          aidl = Path("app/src/main/aidl/com/shizuboost/app/IShizuBoostService.aidl")
+          source = aidl.read_text()
+          methods = {
+              "boolean isDaemonRunning();": "boolean isDaemonRunning() = 1;",
+              "String startDaemon(String nativeBinaryPath, String configContent, String gamelistContent, boolean overwriteConfig);": "String startDaemon(String nativeBinaryPath, String configContent, String gamelistContent, boolean overwriteConfig) = 2;",
+              "String stopDaemon();": "String stopDaemon() = 3;",
+              "String readLogs();": "String readLogs() = 4;",
+              "String readConfig();": "String readConfig() = 5;",
+              "String saveConfig(String content);": "String saveConfig(String content) = 6;",
+          }
+          for old, new in methods.items():
+              if old not in source:
+                  raise SystemExit(f"Expected AIDL method not found: {old}")
+              source = source.replace(old, new, 1)
+          aidl.write_text(source)
           PY
           test -f rust-core/Cargo.toml
           test -f app/build.gradle.kts
