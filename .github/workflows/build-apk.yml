@@ -68,6 +68,98 @@ jobs:
                   raise SystemExit(f"Expected AIDL method not found: {old}")
               source = source.replace(old, new, 1)
           aidl.write_text(source)
+
+          # Repair Rust module/API drift in the uploaded source archive.
+          profiles = Path("rust-core/src/profiles.rs")
+          ps = profiles.read_text()
+          if "fn load_or_create_driver_backup(" not in ps:
+              ps += r"""
+
+          fn load_or_create_driver_backup(dry_run: bool) -> Option<String> {
+              const BACKUP: &str = "/data/local/tmp/shizuboost/driver_opt_in.bak";
+              if let Ok(saved) = std::fs::read_to_string(BACKUP) {
+                  let value = saved.trim();
+                  return if value.is_empty() || value == "__NULL__" {
+                      None
+                  } else {
+                      Some(value.to_string())
+                  };
+              }
+              let current = crate::shell::settings_get(
+                  "global",
+                  "updatable_driver_production_opt_in_apps",
+              );
+              if !dry_run {
+                  if let Some(parent) = std::path::Path::new(BACKUP).parent() {
+                      let _ = std::fs::create_dir_all(parent);
+                  }
+                  let _ = std::fs::write(
+                      BACKUP,
+                      current.as_deref().unwrap_or("__NULL__"),
+                  );
+              }
+              current
+          }
+
+          fn restore_driver_opt_in_from_backup(dry_run: bool) {
+              const BACKUP: &str = "/data/local/tmp/shizuboost/driver_opt_in.bak";
+              if let Ok(saved) = std::fs::read_to_string(BACKUP) {
+                  let value = saved.trim();
+                  let result = if value.is_empty() || value == "__NULL__" {
+                      crate::shell::settings_delete(
+                          "global",
+                          "updatable_driver_production_opt_in_apps",
+                          dry_run,
+                      )
+                  } else {
+                      crate::shell::settings_put(
+                          "global",
+                          "updatable_driver_production_opt_in_apps",
+                          value,
+                          dry_run,
+                      )
+                  };
+                  let _ = result;
+                  if !dry_run {
+                      let _ = std::fs::remove_file(BACKUP);
+                  }
+              }
+          }
+          """
+          if "pub fn list_installed_third_party_pkgs(" not in ps:
+              ps += r"""
+
+          pub fn list_installed_third_party_pkgs(dry_run: bool) -> std::collections::HashSet<String> {
+              let mut packages = std::collections::HashSet::new();
+              if dry_run {
+                  return packages;
+              }
+              if let Ok(output) = crate::shell::run_cmd(
+                  "pm",
+                  &["list", "packages", "-3", "--user", "0"],
+                  false,
+              ) {
+                  for line in output.lines() {
+                      if let Some(package) = line.trim().strip_prefix("package:") {
+                          if !package.is_empty() {
+                              packages.insert(package.to_string());
+                          }
+                      }
+                  }
+              }
+              packages
+          }
+          """
+          profiles.write_text(ps)
+
+          # WebUI stores downscale, FPS and audio preset for each game rule.
+          webui = Path("rust-core/src/webui.rs")
+          ws = webui.read_text()
+          ws = ws.replace(
+              "HashMap<String, (u32, u32)>",
+              "HashMap<String, (u32, u32, String)>",
+          )
+          webui.write_text(ws)
           PY
           test -f rust-core/Cargo.toml
           test -f app/build.gradle.kts
