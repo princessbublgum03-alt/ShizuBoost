@@ -2,81 +2,140 @@
 
 # S H I Z U B O O S T
 
-**A quieter way to take control.**
+**Android performance profiles · Rust + Kotlin · Shizuku**
 
-An Android game-performance daemon with Qualcomm and MediaTek-specific tuning hints.
+An Android utility for game profiles and selected system controls without Root. The Rust daemon runs through Shizuku with shell privileges (UID 2000); the Android app is written in Kotlin.
 
-<br />
-
-<a href="https://github.com/princessbublgum03-alt/ShizuBoost/actions"><strong>VIEW BUILDS ↗</strong></a>
-
-<br />
-<br />
-
-<sub>English | <a href="README.ru.md">Русский</a></sub>
-
-<br />
-
-<sub>Less noise. More control.</sub>
+<sub><a href="README.md">English</a> | <a href="README.ru.md">Русский</a></sub>
 
 </div>
 
 ---
 
-## The control layer
+## Modules
 
-ShizuBoost combines per-app game profiles, Android GameManager commands, graphics-property hints and background-app management in a Shizuku-powered daemon.
+### 1. Background app suspension
 
-- **Game profiles** — apply Gaming, Balanced or Powersaver behavior for configured apps.
-- **GameManager** — request performance mode and per-game FPS / resolution-scale interventions on supported Android versions.
-- **Background control** — optionally restrict, force-stop and suspend selected background apps during gameplay; the daemon attempts to restore them afterwards.
-- **Telemetry** — read SoC details, CPU-cluster topology, Android thermal status, battery temperature and GPU load where the device exposes the required interfaces.
-- **Live controls** — edit configuration and inspect daemon logs from the app.
+**Mechanism**
+- <code>cmd appops set --user 0 PACKAGE RUN_ANY_IN_BACKGROUND ignore</code>
+- <code>am force-stop --user 0 PACKAGE</code>
+- <code>pm suspend --user 0 PACKAGE</code>
+- On profile exit or daemon shutdown: <code>pm unsuspend</code> and AppOps rollback.
 
-## SoC-aware graphics hints
+**What it does**
+- Suspends packages listed in <code>freeze_during_game</code>; the active game is skipped.
+- Does not uninstall or disable the package, so app data and launcher entries remain.
+- Has a built-in protection list for Android core components, several launchers, input methods, Google Play, Google services and Shizuku.
 
-At startup, ShizuBoost identifies the SoC vendor and writes Android graphics properties. These are configuration hints: the device firmware may ignore them, and setting a property does not prove that a renderer or driver feature became active. This is not CPU or GPU overclocking.
+**Limits**
+- This is package suspension, not a universal background-process freezer. VPNs and messengers are not automatically protected by category; review the package list before enabling this module.
+- Android or OEM policy may reject suspension. The daemon logs failures and attempts rollback.
 
-**Qualcomm Snapdragon · Adreno**
-- Requests the HWUI **Skia Vulkan (skiavk)** renderer for subsequent app launches.
-- Sets the **UBWC** gralloc property (debug.gralloc.enable_fb_ubwc=1).
-- Can add configured Gaming-profile packages to Android's Qualcomm **Updatable Production Game Driver** opt-in list.
-- Optional aggressive mode sets debug.egl.swapinterval=0 for Adreno. It is disabled by default unless enabled in the config or per-app rule; it may increase power use or cause visual issues.
+### 2. Per-game Android GameManager
 
-**MediaTek**
-- Identifies selected Dimensity families / platform IDs (including listed 8xxx and 9xxx models) as the flagship tier and requests **Skia Vulkan**.
-- For other detected MediaTek platforms, requests **Skia OpenGL (skiagl)**.
-- Sets the HWUI buffer-age property (debug.hwui.use_buffer_age=true).
+**Mechanism**
+- Android 13+: <code>cmd game set --mode performance --fps VALUE --downscale RATIO PACKAGE</code> when per-app values are configured.
+- Android 12L+: <code>cmd game mode performance PACKAGE</code>.
 
-The current implementation classifies MediaTek tiers from SoC model / platform strings. It does **not** independently detect the installed GPU architecture or benchmark Vulkan support.
+**What it does**
+- Sends per-game FPS and render-scale requests from <code>app_profiles.conf</code>.
+- Clamps requested FPS to the detected display refresh rate (with a 60 Hz floor); accepts downscale ratios from 0.30 to 1.00.
 
-**Renderer override**
+**Limits**
+- These are GameManager requests. Whether they take effect depends on the game, Android version, device configuration and OEM implementation.
+- No measured FPS uplift is claimed. A configured value such as 120 FPS does not prove that a game renders at 120 FPS.
 
-The renderer setting accepts auto, skiavk, skiagl or keep. auto follows the vendor rules above; keep skips the renderer property write. Startup hints are written for later app launches, not injected into an already-running game.
+### 3. PowerHAL and thermal backoff
 
-## Performance & thermal controls
+**Mechanism**
+- Gaming can call <code>cmd power set-fixed-performance-mode-enabled true</code>.
+- Thermal monitoring reads <code>dumpsys thermalservice</code> and battery temperature.
+- At a configured thermal level or battery-temperature cutoff, ShizuBoost requests Fixed Performance Mode off; after cooling, it may request it again.
 
-- **PowerHAL** — requests Android fixed-performance mode in Gaming profiles when enabled and supported; Lite Mode skips the request.
-- **Thermal guard** — disables that fixed-performance request at the configured Android thermal level or battery-temperature cutoff, and can request it again after cooling.
-- **Refresh rate** — writes the detected panel's peak / minimum refresh-rate settings for Gaming, where the ROM allows it.
-- **Touch response** — optionally changes Android's long-press timeout while a game profile is active.
-- **GameManager interventions** — sends configured per-app FPS caps and render downscale values through Android's cmd game interface.
-- **Background workload** — can request cancellation of background ART dexopt jobs and idle or suspend configured background packages during gameplay.
+**What it does**
+- Provides a configurable backoff for the Fixed Performance Mode request.
 
-These are best-effort system requests, not guaranteed performance gains. Availability and behavior depend on Android version, vendor firmware, permissions and device implementation. ShizuBoost does not guarantee higher FPS, lower temperatures or compatibility with every game.
+**Limits**
+- It does not control a fan, cool the phone or prevent OEM thermal throttling.
+- There are no hard-coded S1/S2 stages at 43°C/46°C in the current implementation. Thresholds come from configuration and Android thermal status.
+- PowerHAL support varies by device; a successful command does not establish a benchmarked performance gain.
 
-## Requirements
+### 4. Display refresh-rate profile
 
-- Android 13 or newer
-- ARM64 device
-- Shizuku installed and running
+**Mechanism**
+- Reads available display modes through <code>dumpsys display</code>.
+- Gaming can write <code>peak_refresh_rate</code> and <code>min_refresh_rate</code>, plus vendor settings for Xiaomi, Samsung, OPPO/OnePlus/BBK and Transsion.
+- Original values are saved and restored. If a value was absent, rollback uses <code>settings delete</code>.
+
+**What it does**
+- Requests the highest detected panel refresh rate in Gaming and can request 60 Hz in power-saving mode.
+
+**Limits**
+- The ROM may ignore or override these settings. LTPO/adaptive behavior depends on the original settings and OEM implementation; the requested rate is not guaranteed in every game.
+
+### 5. Qualcomm game-driver opt-in
+
+**Mechanism**
+- On Qualcomm devices, configured Gaming-profile packages can be added to <code>updatable_driver_production_opt_in_apps</code>.
+- The previous setting is retained for restoration.
+
+**What it does**
+- Requests Android's updatable production graphics-driver path for selected games.
+
+**Limits**
+- It does not install a driver or prove that a newer Adreno driver is active. Availability depends on firmware and installed driver packages.
+
+### 6. ART background-job control
+
+**Mechanism**
+- Android 14+: tries <code>pm art cancel</code>.
+- Fallback / earlier versions: <code>cmd package bg-dexopt-job --cancel</code>.
+
+**What it does**
+- Requests cancellation of the background ART dexopt job while the Gaming profile is active.
+
+**Limits**
+- The current code does not run <code>cmd package compile -m speed-profile</code> or compile games in a dedicated worker thread.
+
+### 7. SoC and device monitoring
+
+**Mechanism**
+- Reads Android system properties to identify SoC vendor and model.
+- Reads CPU topology where exposed by the kernel.
+- Reads thermal status, battery telemetry and GPU-load interfaces where available.
+
+**What it does**
+- Displays detected device information and available telemetry in the local WebUI.
+
+**Limits**
+- Some kernel interfaces are unavailable or restricted on certain ROMs. Missing readings are reported as unavailable, not inferred.
+
+## Not implemented in the current source
+
+The following features are not implemented in the current code and are not advertised as working:
+
+- Audio engine using DynamicsProcessing, 10-band EQ, multiband compression or limiter.
+- Per-game audio presets, AudioDeviceCallback or audio-session fallback chain.
+- Game-session controls using <code>cmd netpolicy set restrict-background</code> and <code>deviceidle tempwhitelist</code>.
+- RAM cleaner based on <code>/proc/meminfo</code> or conditional <code>am kill-all</code>.
+- Live Jank percentage / 95th-percentile frame-time measurement through <code>dumpsys gfxinfo</code>.
+- Two-stage thermal policy with fixed 43°C / 46°C thresholds and refresh-rate step-down.
+- Guaranteed FPS gains such as +15–35%.
+
+## What the app does not claim
+
+- Root access is not requested; the service uses Shizuku shell privileges (UID 2000).
+- CPU/GPU overclocking is not implemented.
+- Graphics properties such as <code>debug.hwui.*</code>, <code>debug.gralloc.*</code> and optional Adreno <code>debug.egl.swapinterval</code> are best-effort hints. Firmware may ignore them; writing a property does not prove that a driver feature became active.
+- Universal compatibility or performance uplift is not promised. Behavior depends on Android, OEM firmware, permissions and each game.
+
+## Architecture
+
+- **<code>rust-core/</code>** — ARM64 Android native daemon for profiles, monitoring, GameManager, PowerHAL, display settings and app suspension.
+- **<code>app/</code>** — Kotlin Android shell for Shizuku authorization, UserService lifecycle and the WebView interface.
+- **Local WebUI** — served by the daemon at <code>127.0.0.1:7878</code>.
 
 ## Build
 
-APK builds are handled by GitHub Actions. Open the workflow to see the latest run. After a successful run, download the APK from its **Artifacts** section.
+GitHub Actions builds the Android package. Open the [Actions page](https://github.com/princessbublgum03-alt/ShizuBoost/actions) and download the APK from **Artifacts** after a successful run.
 
----
-
-<div align="center">
-<sub>SHIZUBOOST · LESS NOISE, MORE CONTROL</sub>
-</div>
