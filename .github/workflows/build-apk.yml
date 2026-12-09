@@ -28,11 +28,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK and NDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: yes | sdkmanager --licenses >/dev/null
 
       - name: Install Android 35 platform and NDK
-        run: sdkmanager "platforms;android-35" "ndk;27.2.12479018"
+        shell: bash
+        run: sdkmanager --install "platforms;android-35" "ndk;27.2.12479018"
 
       - name: Locate Android NDK
         shell: bash
