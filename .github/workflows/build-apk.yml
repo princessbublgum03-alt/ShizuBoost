@@ -28,8 +28,25 @@ jobs:
           set -euo pipefail
           test -f ShizuBoost-GitHub-Actions-Fixed.zip
           unzip -o ShizuBoost-GitHub-Actions-Fixed.zip -d . -x '.github/workflows/build-apk.yml'
-          # HTML/CSS contains sequences such as \"#000000 which terminate Rust r# raw strings.
-          sed -i 's/r#\"/r####\"/g; s/\"#;/\"####;/g' rust-core/src/webui.rs
+          # Only the three HTML/manifest constants need a wider Rust raw-string delimiter.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("rust-core/src/webui.rs")
+          lines = path.read_text().splitlines(keepends=True)
+          names = ("MANIFEST_JSON", "APP_ICON_SVG", "DASHBOARD_HTML")
+          inside = False
+          for i, line in enumerate(lines):
+              if any(line.startswith(f"const {name}: &str = r#\"") for name in names):
+                  lines[i] = line.replace('r#"', 'r####"', 1)
+                  inside = True
+              elif inside and line.rstrip().endswith('"#;'):
+                  pos = lines[i].rfind('"#;')
+                  lines[i] = lines[i][:pos] + '"####;' + lines[i][pos + 3:]
+                  inside = False
+          if inside or not all(any(f"const {name}:" in line for line in lines) for name in names):
+              raise SystemExit("Failed to patch Rust raw-string delimiters")
+          path.write_text("".join(lines))
+          PY
           test -f rust-core/Cargo.toml
           test -f app/build.gradle.kts
 
