@@ -1126,7 +1126,7 @@ fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body:
     let _ = stream.write_all(resp.as_bytes());
 }
 
-const MANIFEST_JSON: &str = r#"{
+const MANIFEST_JSON: &str = r##"{
   "name": "ShizuBoost",
   "short_name": "ShizuBoost",
   "start_url": "/",
@@ -1141,9 +1141,9 @@ const MANIFEST_JSON: &str = r#"{
       "purpose": "any maskable"
     }
   ]
-}"#;
+}"##;
 
-const APP_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+const APP_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0A84FF"/>
@@ -1152,9 +1152,9 @@ const APP_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
   </defs>
   <rect width="128" height="128" rx="30" fill="url(#g)"/>
   <path d="M71 24L38 70h22l-5 34 35-48H68l3-32z" fill="#FFFFFF"/>
-</svg>"#;
+</svg>"##;
 
-const DASHBOARD_HTML: &str = r#"<!doctype html>
+const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -2961,4 +2961,4 @@ setInterval(() => { if (!document.hidden) { refresh(); syncAudioUI(false); syncO
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); syncAudioUI(false); syncOverlayUI(); } });
 </script>
 </body>
-</html>"#;
+</html>"##;
