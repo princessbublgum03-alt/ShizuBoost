@@ -1,47 +1,75 @@
 # ShizuBoost
 
-[English](README.md) | **Русский**
+**English** | [Русский](README.ru.md)
 
-Минималистичный оптимизатор производительности и звука для Android 13–17 на **Rust + Kotlin**, работающий через **Shizuku (`UID 2000`, без Root)**.
+A lightweight Android performance and gaming-audio utility for Android 13–17, built with **Rust and Kotlin** and designed to work through **Shizuku (UID 2000, no root required)**.
 
-Без рекламы, без фоновой телеметрии, без «магических» `setprop`-пустышек и без ломки системных настроек.
+- No ads or background analytics.
+- No fake `setprop` tweaks.
+- No attempts to modify protected kernel or SELinux settings without root.
+- Changes are designed to be reversible when a game session ends or the user resets the app.
+
+> **Compatibility note:** Available controls and their effects depend on the Android version, device manufacturer, firmware, and audio HAL. Performance gains are not guaranteed. The app should report when an OEM restriction prevents a feature from starting.
 
 ---
 
-## Что реально работает (проверено на Android 13–17, UID 2000)
+## Features
 
-| Модуль | Механизм Android / Shizuku | Реальный эффект |
+| Feature | Implementation | Purpose |
 |---|---|---|
-| **Автозаморозка фона (Hail Suspend)** | `RUN_ANY_IN_BACKGROUND ignore` + `am force-stop` + `pm suspend` (с автоматической разморозкой при выходе из игры и защитой IME/лаунчера/VPN/мессенджеров) | Освобождает CPU и RAM без удаления данных, иконок и виджетов |
-| **GameManager Per-Game** | `cmd game set --mode performance --downscale <0.75–1.0> --fps <Hz>` + `cmd game mode performance` | Реальный прирост FPS (**+15–35%** при downscale `0.80–0.85x`) и ровный frame-time |
-| **PowerHAL + Двухступенчатый Thermal Guard** | `cmd power set-fixed-performance-mode-enabled true`; **S1** (43°C) → откат в Lite; **S2** (46°C) → шаг герцовки вниз; восстановление на 41°C | Убирает просадки частот и не даёт смартфону дойти до жёсткого OEM-троттлинга |
-| **Синхронизация герцовки экрана** | `peak_refresh_rate` / `min_refresh_rate` + OEM-ключи (Xiaomi, Samsung, OPlus/BBK, Transsion) с откатом через `settings delete` (сохраняет LTPO) | Пробивает 60 Гц лок в играх на 90/120 Гц и не тратит 120 Гц в играх с лимитом 60 FPS |
-| **Блокировка фоновых закачек + Doze-защита** | `cmd netpolicy set restrict-background true` на время игры (с откатом) + `deviceidle tempwhitelist` для активной игры | Убирает скачки пинга и фризы UFS от фоновых обновлений Play Store и облачных бэкапов |
-| **Умная очистка RAM** | Чтение `/proc/meminfo` без форков; `am kill-all` запускается **только** при `MemAvailable < 1536 МБ` или `< 25%` | Не вызывает холодный перезапуск системных сервисов и микрофризы на телефонах с 8–16 ГБ ОЗУ |
-| **Оптимизация ART + Adreno Driver** | `cmd package compile -m speed-profile` (с докомпилом свежих игр в `speed` в 1 поток) + `updatable_driver_production_opt_in_apps` (Snapdragon) + отмена фонового `pm art cancel` | Быстрее старт игр, меньше статтеров от фонового dexopt, свежий драйвер Adreno |
-| **Игровой звук (0 мс)** | Нативный HAL `DynamicsProcessing` (10-band EQ + 3-band MBC + brickwall-лимитер, приоритет 100, `Equalizer`-фоллбэк, `AudioDeviceCallback`) + пресеты на каждую игру через Shizuku | Вытягивает тихие шаги (2.8–8 кГц) и сжимает громкие выстрелы без loopback-задержки; авто-выключение вне игр |
-| **Живой замер плавности** | `dumpsys gfxinfo <pkg>` в игровом режиме (**Jank %** и **95p кадр, мс**) | Показывает цифрами реальный эффект от настроек прямо во вкладке **Обзор** |
+| Background app suspension | Android background-execution controls, `am force-stop`, and `pm suspend`, with exclusions for critical apps | Reduces background activity during a game without uninstalling apps or deleting their data |
+| Per-game GameManager controls | Android GameManager commands, including performance mode and supported downscaling/FPS options | Applies supported per-game graphics settings |
+| Power and thermal guard | Power HAL performance-mode control with staged thermal responses | Adjusts performance behavior as device temperature changes |
+| Refresh-rate management | Android refresh-rate settings and selected OEM-specific keys, with restoration | Coordinates display refresh rate with the active game where firmware permits |
+| Background network limits | Temporary background-data restriction and Doze allowlisting for the active game | Reduces interruptions from background transfers during play |
+| Memory-aware cleanup | Reads `/proc/meminfo`; only considers `am kill-all` when available memory is low | Avoids frequent, indiscriminate process killing |
+| ART and graphics-driver controls | Supported ART compilation commands and the Android updatable-driver opt-in setting | Helps prepare selected games and use supported driver options |
+| Game audio processing | Android audio effects such as DynamicsProcessing, with Equalizer fallback and per-game presets | Provides equalization and dynamic-range control without an audio loopback pipeline |
+| Smoothness metrics | Reads `dumpsys gfxinfo` frame statistics | Shows frame-jank and frame-time measurements when available |
+
+The table describes the intended mechanisms. Some commands are OEM- or OS-dependent and may be unavailable on a particular device. ShizuBoost should not treat a command being accepted as proof of a measurable FPS or latency improvement.
 
 ---
 
-## Чем отличается от «пустышек» из Play Market
+## Safety and reversibility
 
-- **Не трогает заблокированные SELinux/ядерные твики без Root** — ноль попыток записи в `/sys`/`/proc` и ноль фиктивных `setprop` (`debug.egl.swapinterval`, `debug.gralloc.*`, `long_press_timeout`).
-- **Не «чистит кэш» каждые 5 секунд** — освобождает RAM только при реальной нехватке по `/proc/meminfo`.
-- **Не врёт про активный аудио-движок** — если прошивка/HAL заблокировала `session 0` или контроль перехватил OEM Dolby/Dirac, интерфейс честно сообщает об этом и останавливает сервис.
-- **Чистый откат** — при выходе из игры, остановке демона или нажатии «Сбросить» возвращаются все изменённые настройки, `netpolicy`, DND, герцовка (LTPO) и замороженные приложения.
-
----
-
-## Архитектура
-
-- **Ядро (`rust-core/`)** — нативный бинарник `aarch64-linux-android` (`opt-level=3`, `lto=fat`, `panic=abort`, LLD 16KB page-size), запускается от `UID 2000` через `Shizuku UserService`, слушает события `logcat -b events` и поднимает локальный WebUI на `127.0.0.1:7878`.
-- **Android-оболочка (`app/`)** — Kotlin, без стороннего UI-блоата, встроенный WebView, плитка быстрых настроек (`ShizuBoostTileService`), нативный аудио-сервис (`ShizuBoostAudioService`) и экспорт/импорт конфигурации.
+- Does not attempt privileged writes to protected `/sys` or `/proc` paths.
+- Avoids placeholder graphics properties and unsupported kernel tweaks.
+- Does not run memory cleanup on a fixed timer.
+- Reports when the device firmware or audio HAL blocks an audio feature.
+- Restores settings changed for a gaming session when the session ends, the daemon stops, or the user selects **Reset**. Restoration depends on the relevant Android/OEM interface remaining available.
 
 ---
 
-## Сборка и запуск
+## Architecture
 
-1. Загрузите содержимое архива в репозиторий GitHub — workflow `.github/workflows/build-apk.yml` автоматически соберёт `Rust`-ядро (NDK + LLD) и релизный APK с R8.
-2. Установите собранный APK, запустите **Shizuku** (беспроводная отладка) и выдайте разрешение **ShizuBoost**.
-3. Нажмите **«Запустить ShizuBoost»** — после запуска приложение можно закрыть, Rust-демон продолжит работу в фоне.
+- **Rust core (`rust-core/`)**: builds as an `aarch64-linux-android` native binary. It runs through the Shizuku UserService under UID 2000, listens for game-related events from `logcat -b events`, and serves a local Web UI at `127.0.0.1:7878`.
+- **Android app (`app/`)**: Kotlin application with an embedded WebView, a Quick Settings tile (`ShizuBoostTileService`), a native audio service (`ShizuBoostAudioService`), and configuration export/import.
+
+---
+
+## Build
+
+The GitHub Actions workflow at `.github/workflows/build-apk.yml`:
+
+1. Sets up JDK 17, Android SDK/NDK, and the Rust Android ARM64 target.
+2. Builds the Rust core for `aarch64-linux-android`.
+3. Stages the native library and configuration assets into the Android app.
+4. Builds the optimized release APK with Gradle and uploads it as a workflow artifact.
+
+To build locally, install JDK 17, Android SDK/NDK, Rust stable with the `aarch64-linux-android` target, and Gradle 8.10.2. Then build the Rust core and run `gradle assembleRelease` from the repository root using the same NDK linker configuration as the workflow.
+
+## Install and run
+
+1. Download the APK from the successful **Build ShizuBoost APK** GitHub Actions run.
+2. Install ShizuBoost on an Android 13–17 device.
+3. Start Shizuku (wireless debugging or another supported method) and grant ShizuBoost permission.
+4. Open ShizuBoost and select **Start ShizuBoost**.
+
+The Rust daemon can continue running after the app's main screen is closed, subject to Android background-service and Shizuku lifecycle rules.
+
+---
+
+## Project status
+
+ShizuBoost is intended for ARM64 Android devices. Device-specific behavior must be validated on the target phone and firmware. Back up important data before testing system-level controls, and disable any feature that behaves unexpectedly on your device.
