@@ -4,10 +4,10 @@ interface IShizuBoostService {
     // Official Shizuku UserService destroy transaction code
     void destroy() = 16777114;
 
-    boolean isDaemonRunning();
-    String startDaemon(String nativeBinaryPath, String configContent, String gamelistContent, boolean overwriteConfig);
-    String stopDaemon();
-    String readLogs();
-    String readConfig();
-    String saveConfig(String content);
+    boolean isDaemonRunning() = 1;
+    String startDaemon(String nativeBinaryPath, String configContent, String gamelistContent, boolean overwriteConfig) = 2;
+    String stopDaemon() = 3;
+    String readLogs() = 4;
+    String readConfig() = 5;
+    String saveConfig(String content) = 6;
 }
