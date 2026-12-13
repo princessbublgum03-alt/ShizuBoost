@@ -1043,7 +1043,7 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
     let jank_json = jank_pct.map(|j| format!("{:.1}", j)).unwrap_or_else(|| "null".to_string());
     let p95_json = p95_ms.map(|m| m.to_string()).unwrap_or_else(|| "null".to_string());
     let frame_src_json = frame_src
-        .map(|s| format!("\\\"{}\\\"", escape_json(s)))
+        .map(|s| format!("\"{}\"", escape_json(s)))
         .unwrap_or_else(|| "null".to_string());
     let freeze_exclude_json: String = format!(
         "[{}]",
