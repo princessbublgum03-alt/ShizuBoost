@@ -1,75 +1,138 @@
-# ShizuBoost
+<div align="right">
 
-**English** | [Русский](README.ru.md)
+**English | [Русский](README.ru.md)**
 
-A lightweight Android performance and gaming-audio utility for Android 13–17, built with **Rust and Kotlin** and designed to work through **Shizuku (UID 2000, no root required)**.
+</div>
 
-- No ads or background analytics.
-- No fake `setprop` tweaks.
-- No attempts to modify protected kernel or SELinux settings without root.
-- Changes are designed to be reversible when a game session ends or the user resets the app.
+<div align="center">
 
-> **Compatibility note:** Available controls and their effects depend on the Android version, device manufacturer, firmware, and audio HAL. Performance gains are not guaranteed. The app should report when an OEM restriction prevents a feature from starting.
+# <a href="https://github.com/princessbublgum03-alt/ShizuBoost">ShizuBoost</a>
+
+<p>
+  <strong>More control over your game. Less background noise.</strong>
+</p>
+
+<p>
+  <a href="https://github.com/princessbublgum03-alt/ShizuBoost/actions"><strong>Build APK</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/princessbublgum03-alt/ShizuBoost/releases"><strong>Releases</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/princessbublgum03-alt/ShizuBoost">Source code</a>
+</p>
+
+<p>
+  <strong><span style="color:#7C6EE6">RUST + KOTLIN</span></strong>
+  &nbsp; / &nbsp;
+  <strong><span style="color:#299D83">SHIZUKU · NO ROOT</span></strong>
+  &nbsp; / &nbsp;
+  <strong><span style="color:#D18A42">ANDROID 13–17</span></strong>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/version-1.4.0-7C6EE6?style=flat-square" alt="Version 1.4.0">
+  <img src="https://img.shields.io/badge/platform-Android%2013%E2%80%9317-299D83?style=flat-square" alt="Android 13–17">
+  <img src="https://img.shields.io/badge/architecture-ARM64-D18A42?style=flat-square" alt="ARM64">
+  <img src="https://img.shields.io/badge/root-not%20required-299D83?style=flat-square" alt="Root not required">
+</p>
+
+</div>
 
 ---
+
+**ShizuBoost** is an Android gaming performance and audio utility built with **Rust + Kotlin**. It uses **Shizuku (UID 2000)** to access supported system controls without requiring root.
+
+The project focuses on practical, reversible changes: managing background activity, applying supported per-game settings, monitoring frame smoothness, and tuning game audio.
+
+> **Compatibility matters.** Android commands and OEM interfaces vary across devices and firmware. A feature may be unavailable or behave differently on a particular phone. ShizuBoost does not guarantee a fixed FPS gain or identical results across devices.
 
 ## Features
 
-| Feature | Implementation | Purpose |
-|---|---|---|
-| Background app suspension | Android background-execution controls, `am force-stop`, and `pm suspend`, with exclusions for critical apps | Reduces background activity during a game without uninstalling apps or deleting their data |
-| Per-game GameManager controls | Android GameManager commands, including performance mode and supported downscaling/FPS options | Applies supported per-game graphics settings |
-| Power and thermal guard | Power HAL performance-mode control with staged thermal responses | Adjusts performance behavior as device temperature changes |
-| Refresh-rate management | Android refresh-rate settings and selected OEM-specific keys, with restoration | Coordinates display refresh rate with the active game where firmware permits |
-| Background network limits | Temporary background-data restriction and Doze allowlisting for the active game | Reduces interruptions from background transfers during play |
-| Memory-aware cleanup | Reads `/proc/meminfo`; only considers `am kill-all` when available memory is low | Avoids frequent, indiscriminate process killing |
-| ART and graphics-driver controls | Supported ART compilation commands and the Android updatable-driver opt-in setting | Helps prepare selected games and use supported driver options |
-| Game audio processing | Android audio effects such as DynamicsProcessing, with Equalizer fallback and per-game presets | Provides equalization and dynamic-range control without an audio loopback pipeline |
-| Smoothness metrics | Reads `dumpsys gfxinfo` frame statistics | Shows frame-jank and frame-time measurements when available |
+### Gaming performance
 
-The table describes the intended mechanisms. Some commands are OEM- or OS-dependent and may be unavailable on a particular device. ShizuBoost should not treat a command being accepted as proof of a measurable FPS or latency improvement.
+- **Background app management.** Temporarily restricts or suspends selected background apps, with exclusions for essential services such as launchers, keyboards, VPNs, and messaging apps.
+- **Per-game GameManager controls.** Uses Android's supported game-mode, downscaling, and FPS controls where available.
+- **Power and thermal guard.** Applies supported performance-mode controls and staged responses to rising device temperature.
+- **Refresh-rate management.** Coordinates display refresh settings with the active game and restores changed values when the session ends.
+- **Network and Doze controls.** Temporarily limits selected background activity during gameplay to reduce avoidable interruptions.
+- **Memory-aware cleanup.** Checks available memory before considering process cleanup instead of killing apps on a fixed timer.
+- **ART and graphics-driver options.** Uses supported package compilation and updatable-driver settings where the device exposes them.
 
----
+### Game audio
 
-## Safety and reversibility
+- **Native Android audio effects.** Uses DynamicsProcessing with an Equalizer fallback when supported by the device.
+- **Per-game presets.** Keeps audio settings associated with individual games.
+- **Device-aware behavior.** Detects audio-device changes and reports when the OEM audio stack prevents an effect from starting.
 
-- Does not attempt privileged writes to protected `/sys` or `/proc` paths.
-- Avoids placeholder graphics properties and unsupported kernel tweaks.
-- Does not run memory cleanup on a fixed timer.
-- Reports when the device firmware or audio HAL blocks an audio feature.
-- Restores settings changed for a gaming session when the session ends, the daemon stops, or the user selects **Reset**. Restoration depends on the relevant Android/OEM interface remaining available.
+### Monitoring
 
----
+- **Frame smoothness metrics.** Reads available `dumpsys gfxinfo` statistics, including jank and frame-time information.
+- **Transparent status.** The interface should distinguish between a requested setting and a feature that the device actually allows.
+
+## Designed to avoid placebo tweaks
+
+- No attempts to write to protected `/sys` or `/proc` paths without the required privileges.
+- No fake graphics properties or unsupported kernel tweaks.
+- No routine cache-clearing or indiscriminate process killing.
+- No claim that a command being accepted automatically means higher FPS or lower latency.
+- Session changes are intended to be reversible when the game ends, the daemon stops, or the user selects **Reset**. Exact restoration depends on the Android version and OEM implementation.
 
 ## Architecture
 
-- **Rust core (`rust-core/`)**: builds as an `aarch64-linux-android` native binary. It runs through the Shizuku UserService under UID 2000, listens for game-related events from `logcat -b events`, and serves a local Web UI at `127.0.0.1:7878`.
-- **Android app (`app/`)**: Kotlin application with an embedded WebView, a Quick Settings tile (`ShizuBoostTileService`), a native audio service (`ShizuBoostAudioService`), and configuration export/import.
-
----
+| Component | Role |
+| --- | --- |
+| **Rust core (`rust-core/`)** | ARM64 Android native binary, built with release optimizations and launched through Shizuku UserService under UID 2000 |
+| **Android app (`app/`)** | Kotlin application with an embedded WebView, Quick Settings tile, audio service, and configuration import/export |
+| **Game detection** | Listens for relevant events from `logcat -b events` |
+| **Local Web UI** | Served by the Rust process at `127.0.0.1:7878` |
 
 ## Build
 
-The GitHub Actions workflow at `.github/workflows/build-apk.yml`:
+The project includes a GitHub Actions workflow:
 
-1. Sets up JDK 17, Android SDK/NDK, and the Rust Android ARM64 target.
-2. Builds the Rust core for `aarch64-linux-android`.
-3. Stages the native library and configuration assets into the Android app.
-4. Builds the optimized release APK with Gradle and uploads it as a workflow artifact.
+`.github/workflows/build-apk.yml`
 
-To build locally, install JDK 17, Android SDK/NDK, Rust stable with the `aarch64-linux-android` target, and Gradle 8.10.2. Then build the Rust core and run `gradle assembleRelease` from the repository root using the same NDK linker configuration as the workflow.
+On a push to `main` (or through manual workflow dispatch), it:
+
+1. Sets up JDK 17 and the Android SDK/NDK.
+2. Installs the Rust stable toolchain and the `aarch64-linux-android` target.
+3. Compiles the Rust core for ARM64.
+4. Stages the native library and app assets.
+5. Builds the optimized release APK with Gradle.
+6. Uploads the APK as a workflow artifact.
+
+### Build locally
+
+You will need:
+
+- JDK 17
+- Android SDK and NDK (the workflow uses NDK `27.2.12479018`)
+- Rust stable with target `aarch64-linux-android`
+- Gradle 8.10.2
+
+The CI workflow contains the reference NDK linker configuration and build commands.
 
 ## Install and run
 
-1. Download the APK from the successful **Build ShizuBoost APK** GitHub Actions run.
-2. Install ShizuBoost on an Android 13–17 device.
-3. Start Shizuku (wireless debugging or another supported method) and grant ShizuBoost permission.
-4. Open ShizuBoost and select **Start ShizuBoost**.
+1. Download the APK artifact from a successful [GitHub Actions build](https://github.com/princessbublgum03-alt/ShizuBoost/actions).
+2. Install the APK on an ARM64 device running Android 13–17.
+3. Start **Shizuku** using wireless debugging or another supported method.
+4. Grant ShizuBoost permission in Shizuku.
+5. Open the app and tap **Start ShizuBoost**.
 
-The Rust daemon can continue running after the app's main screen is closed, subject to Android background-service and Shizuku lifecycle rules.
-
----
+The Rust daemon is designed to continue running after the main screen is closed, subject to Android and Shizuku lifecycle restrictions.
 
 ## Project status
 
-ShizuBoost is intended for ARM64 Android devices. Device-specific behavior must be validated on the target phone and firmware. Back up important data before testing system-level controls, and disable any feature that behaves unexpectedly on your device.
+**Current project version: 1.4.0**
+
+ShizuBoost is intended for ARM64 Android devices. Validate device-dependent features on your own model and firmware. System controls can differ significantly between manufacturers, and some may be unavailable even when the Android version is supported.
+
+---
+
+<div align="center">
+
+<strong><span style="color:#7C6EE6">Tune with purpose.</span> <span style="color:#299D83">Measure what changes.</span> <span style="color:#D18A42">Keep control.</span></strong>
+
+<sub>ShizuBoost · Rust/Kotlin · Shizuku · Android</sub>
+
+</div>
