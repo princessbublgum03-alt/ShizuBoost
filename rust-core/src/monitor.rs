@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::profiles::{Optimizer, ProfileMode};
-use crate::shell::run_cmd;
+use crate::shell::{run_cmd, settings_get};
 use crate::signals;
 use crate::soc::{is_battery_saver_enabled, read_battery_telemetry, read_thermal_status};
 use std::fs;
@@ -42,13 +42,29 @@ pub fn run_daemon(
         }
     }
 
+    let mut redmagic_switch_state: Option<bool> = read_redmagic_switch();
+    if let Some(sw_on) = redmagic_switch_state {
+        println!(
+            "[redmagic] Hardware Game Switch detected (active={})",
+            sw_on
+        );
+        if sw_on {
+            if let Ok(mut opt) = optimizer.lock() {
+                opt.manual_override = true;
+                opt.apply_gaming(None, None);
+            }
+        }
+    }
+
     let mut debounce = Duration::from_millis(debounce_ms);
     let guard_interval = Duration::from_secs(15);
+    let config_poll_interval = Duration::from_secs(2);
     let unlock_poll_interval = Duration::from_secs(1);
     let mut pending_pkg: Option<(String, Instant)> = None;
     let mut awaiting_unlock = false;
     let mut last_unlock_poll = Instant::now();
     let mut last_guard = Instant::now();
+    let mut last_config_poll = Instant::now();
     let mut last_cfg_mtime: Option<SystemTime> = config_path
         .as_ref()
         .and_then(|p| fs::metadata(p).ok()?.modified().ok());
@@ -156,6 +172,10 @@ pub fn run_daemon(
                                     opt.apply_balanced();
                                 }
                             }
+                        } else if !is_on {
+                            opt.pause_fixed_perf_for_screen_off();
+                        } else {
+                            opt.resume_fixed_perf_after_screen_on();
                         }
                     }
                 }
@@ -216,8 +236,9 @@ pub fn run_daemon(
                 }
             }
 
-            if last_guard.elapsed() >= guard_interval {
-                // Hot-reload app_profiles.conf if edited while daemon is running
+            // Hot-reload app_profiles.conf every 2s so external edits apply promptly
+            if last_config_poll.elapsed() >= config_poll_interval {
+                last_config_poll = Instant::now();
                 if let Some(ref cfg_path) = config_path {
                     if let Ok(meta) = fs::metadata(cfg_path) {
                         if let Ok(mtime) = meta.modified() {
@@ -228,27 +249,47 @@ pub fn run_daemon(
                                     .map(|o| o.last_self_write_mtime == Some(mtime))
                                     .unwrap_or(false);
                                 if !is_self_write {
-                                if let Ok(new_cfg) = Config::load_from_file(cfg_path) {
-                                    debounce_ms = new_cfg.app_debounce_ms;
-                                    debounce = Duration::from_millis(debounce_ms);
-                                    if let Ok(mut opt) = optimizer.lock() {
-                                        println!(
-                                            "[config] Hot-reloaded {:?} ({} rules, debounce={}ms)",
-                                            cfg_path,
-                                            new_cfg.app_rules.len(),
-                                            debounce_ms
-                                        );
-                                        opt.config = new_cfg;
-                                        opt.sync_snapdragon_game_driver_pool();
-                                        opt.sync_angle_driver_pool();
+                                    if let Ok(new_cfg) = Config::load_from_file(cfg_path) {
+                                        debounce_ms = new_cfg.app_debounce_ms;
+                                        debounce = Duration::from_millis(debounce_ms);
+                                        if let Ok(mut opt) = optimizer.lock() {
+                                            println!(
+                                                "[config] Hot-reloaded {:?} ({} rules, debounce={}ms)",
+                                                cfg_path,
+                                                new_cfg.app_rules.len(),
+                                                debounce_ms
+                                            );
+                                            opt.config = new_cfg;
+                                            opt.sync_snapdragon_game_driver_pool();
+                                            opt.sync_angle_driver_pool();
+                                        }
                                     }
-                                }
                                 }
                             }
                         }
                     }
                 }
+            }
 
+            if last_guard.elapsed() >= guard_interval {
+                if let Some(prev_sw) = redmagic_switch_state {
+                    if let Some(cur_sw) = read_redmagic_switch() {
+                        if cur_sw != prev_sw {
+                            redmagic_switch_state = Some(cur_sw);
+                            if let Ok(mut opt) = optimizer.lock() {
+                                if cur_sw {
+                                    println!("[redmagic] Hardware Game Switch ON -> Gaming");
+                                    opt.manual_override = true;
+                                    opt.apply_gaming(None, None);
+                                } else {
+                                    println!("[redmagic] Hardware Game Switch OFF -> Balanced");
+                                    opt.manual_override = false;
+                                    opt.apply_balanced();
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Ok(mut opt) = optimizer.lock() {
                     run_periodic_guards(&mut opt);
                 }
@@ -334,6 +375,11 @@ fn is_transient_overlay(pkg: &str) -> bool {
         pkg,
         "com.android.systemui"
             | "com.google.android.inputmethod.latin"
+            | "com.touchtype.swiftkey"
+            | "ru.yandex.androidkeyboard"
+            | "com.samsung.android.honeyboard"
+            | "com.baidu.input"
+            | "com.sohu.inputmethod.sogou"
             | "com.android.permissioncontroller"
             | "com.google.android.permissioncontroller"
             | "com.google.android.gms"
@@ -341,7 +387,28 @@ fn is_transient_overlay(pkg: &str) -> bool {
             | "com.android.vending"
             | "com.android.incallui"
             | "com.google.android.dialer"
+            | "cn.nubia.gamelauncher"
+            | "cn.nubia.gameassist"
+            | "com.vivo.gamecube"
+            | "com.vivo.game"
+            | "com.miui.securitycenter"
+            | "com.oplus.games"
+            | "com.coloros.gamespace"
+            | "com.samsung.android.game.gametools"
+            | "com.asus.gamewidget"
+            | "com.blackshark.sharkspace"
+            | "com.zui.game.service"
     )
+}
+
+/// Reads the REDMAGIC / Nubia physical red game switch (`gcs_need_kill_game_launcher`:
+/// "0" = ON, "1" = OFF). Returns `None` on non-REDMAGIC devices so polling is skipped.
+fn read_redmagic_switch() -> Option<bool> {
+    match settings_get("global", "gcs_need_kill_game_launcher").as_deref() {
+        Some("0") => Some(true),
+        Some("1") => Some(false),
+        _ => None,
+    }
 }
 
 /// Checks if Android Keyguard/Lockscreen is currently showing without false positives from
@@ -419,24 +486,71 @@ fn is_valid_package_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
 }
 
-fn detect_current_foreground_package() -> Option<String> {
-    let out = run_cmd("dumpsys", &["activity", "activities"], false).ok()?;
-    for line in out.lines() {
-        if line.contains("topResumedActivity")
-            || line.contains("mResumedActivity")
-            || line.contains("ResumedActivity:")
-        {
-            for word in line.split_whitespace() {
-                if let Some((pkg, _)) = word.split_once('/') {
-                    let clean = pkg.trim_matches(|c: char| {
-                        !c.is_ascii_alphanumeric() && c != '.' && c != '_'
-                    });
-                    if is_valid_package_name(clean) {
-                        return Some(clean.to_string());
-                    }
-                }
+fn extract_pkg_from_activity_line(line: &str) -> Option<String> {
+    for word in line.split_whitespace() {
+        if let Some((pkg, _)) = word.split_once('/') {
+            let clean = pkg.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != '.' && c != '_'
+            });
+            if is_valid_package_name(clean) {
+                return Some(clean.to_string());
             }
         }
     }
     None
+}
+
+fn detect_current_foreground_package() -> Option<String> {
+    let out = run_cmd("dumpsys", &["activity", "activities"], false).ok()?;
+    // Pass 1: prefer topResumedActivity (accurate in split-screen / PiP / multi-display)
+    for line in out.lines() {
+        if line.contains("topResumedActivity") {
+            if let Some(pkg) = extract_pkg_from_activity_line(line) {
+                return Some(pkg);
+            }
+        }
+    }
+    // Pass 2: fallback to mResumedActivity / ResumedActivity:
+    for line in out.lines() {
+        if line.contains("mResumedActivity") || line.contains("ResumedActivity:") {
+            if let Some(pkg) = extract_pkg_from_activity_line(line) {
+                return Some(pkg);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_screen_state_line() {
+        assert_eq!(parse_screen_state_line("I/power_screen_state( 123): [0,2,0,0,10]"), Some(false));
+        assert_eq!(parse_screen_state_line("I/power_screen_state( 123): [1,0,0,0,15]"), Some(true));
+        assert_eq!(parse_screen_state_line("I/am_focused_activity( 123): [0,com.foo/.Bar]"), None);
+    }
+
+    #[test]
+    fn test_parse_package_from_event_line() {
+        assert_eq!(
+            parse_package_from_event_line("I/wm_set_resumed_activity( 100): [0,com.tencent.ig/com.epicgames.ue4.GameActivity,realStart]"),
+            Some("com.tencent.ig".to_string())
+        );
+        assert_eq!(
+            parse_package_from_event_line("I/wm_on_top_resumed_gained_called( 100): [12345,com.miHoYo.GenshinImpact/.MainActivity,topWhenResuming]"),
+            Some("com.miHoYo.GenshinImpact".to_string())
+        );
+        assert_eq!(parse_package_from_event_line("malformed line"), None);
+    }
+
+    #[test]
+    fn test_is_valid_package_name() {
+        assert!(is_valid_package_name("com.tencent.ig"));
+        assert!(is_valid_package_name("org.ppsspp.ppsspp_gold"));
+        assert!(!is_valid_package_name("invalid"));
+        assert!(!is_valid_package_name("com.bad pkg"));
+        assert!(!is_valid_package_name(""));
+    }
 }

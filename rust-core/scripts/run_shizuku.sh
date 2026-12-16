@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# ShizuBoost v1.4.0 Launcher via Shizuku `rish` (Android 13-17, UID 2000, NO ROOT)
-# Safely streams binary, app_profiles.conf, and 536-game gamelist.txt via stdin.
+# ShizuBoost v1.4.1 Launcher via Shizuku `rish` (Android 13-17, UID 2000, NO ROOT)
+# Safely streams binary, app_profiles.conf, and 564-game gamelist.txt via stdin.
 # Waits for graceful SIGTERM exit and unlinks old binary before deploy (prevents ETXTBSY).
 #
 # Usage:
@@ -29,7 +29,7 @@ stop_daemon_remote() {
     rish -c "
     if [ -f '$PID_FILE' ]; then
         OLD_PID=\$(cat '$PID_FILE')
-        if kill -0 \"\$OLD_PID\" 2>/dev/null; then
+        if [ -n \"\$OLD_PID\" ] && kill -0 \"\$OLD_PID\" 2>/dev/null && tr '\\0' ' ' < \"/proc/\$OLD_PID/cmdline\" 2>/dev/null | grep -q shizuboost; then
             kill -TERM \"\$OLD_PID\" 2>/dev/null
             i=0
             while [ \$i -lt 25 ] && kill -0 \"\$OLD_PID\" 2>/dev/null; do
@@ -39,9 +39,11 @@ stop_daemon_remote() {
             if kill -0 \"\$OLD_PID\" 2>/dev/null; then
                 kill -KILL \"\$OLD_PID\" 2>/dev/null
             fi
+            echo \"Stopped ShizuBoost (PID \$OLD_PID)\"
+        else
+            echo 'Stale PID file removed (process was not shizuboost).'
         fi
-        rm -f '$PID_FILE'
-        echo \"Stopped ShizuBoost (PID \$OLD_PID)\"
+        rm -f '$PID_FILE' '$DST_DIR/session.token'
     else
         echo 'No PID file found.'
     fi
@@ -54,9 +56,14 @@ case "$ACTION" in
         ;;
     status)
         rish -c "
-        if [ -f '$PID_FILE' ] && kill -0 \$(cat '$PID_FILE') 2>/dev/null; then
-            echo 'ShizuBoost is RUNNING (PID '\$(cat '$PID_FILE')')'
-            '$DST_DIR/shizuboost' -s
+        if [ -f '$PID_FILE' ]; then
+            OLD_PID=\$(cat '$PID_FILE')
+            if [ -n \"\$OLD_PID\" ] && kill -0 \"\$OLD_PID\" 2>/dev/null && tr '\\0' ' ' < \"/proc/\$OLD_PID/cmdline\" 2>/dev/null | grep -q shizuboost; then
+                echo \"ShizuBoost is RUNNING (PID \$OLD_PID)\"
+                '$DST_DIR/shizuboost' -s
+            else
+                echo 'ShizuBoost is NOT running (stale PID file).'
+            fi
         else
             echo 'ShizuBoost is NOT running.'
         fi
@@ -88,10 +95,17 @@ case "$ACTION" in
         fi
 
         rish -c "
-        nohup '$DST_DIR/shizuboost' daemon --config '$DST_DIR/app_profiles.conf' $EXTRA_FLAG > '$LOG_FILE' 2>&1 </dev/null &
+        if command -v setsid >/dev/null 2>&1; then
+            setsid '$DST_DIR/shizuboost' daemon --config '$DST_DIR/app_profiles.conf' $EXTRA_FLAG > '$LOG_FILE' 2>&1 </dev/null &
+        else
+            nohup '$DST_DIR/shizuboost' daemon --config '$DST_DIR/app_profiles.conf' $EXTRA_FLAG > '$LOG_FILE' 2>&1 </dev/null &
+        fi
         NEW_PID=\$!
-        echo \"\$NEW_PID\" > '$PID_FILE'
-        echo \"ShizuBoost v1.4.0 started in background (PID \$NEW_PID)\"
+        sleep 0.3
+        if [ -f '$PID_FILE' ]; then
+            NEW_PID=\$(cat '$PID_FILE')
+        fi
+        echo \"ShizuBoost v1.4.1 started in background (PID \$NEW_PID)\"
         "
         if [ "$EXTRA_FLAG" = "--webui" ]; then
             echo "WebUI available at: http://127.0.0.1:7878"

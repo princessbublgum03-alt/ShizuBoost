@@ -1,5 +1,5 @@
 use crate::config::{AppRule, Config};
-use crate::display::{DisplayController, DisplayVendor};
+use crate::display::DisplayController;
 use crate::freezer::AppFreezer;
 use crate::notify;
 use crate::shell::{run_cmd, setprop, settings_delete, settings_get, settings_put};
@@ -118,7 +118,6 @@ pub struct StateSnapshot {
     pub dnd_enabled_by_us: bool,
     pub fixed_perf_applied: bool,
     pub active_rule_lite: bool,
-    pub swapinterval_modified: bool,
     pub audio_in_game_notified: bool,
     pub audio_notified_preset: Option<String>,
     pub netpolicy_restricted_by_us: bool,
@@ -143,6 +142,7 @@ pub struct Optimizer {
     pub screen_on: bool,
     pub manual_override: bool,
     pub last_self_write_mtime: Option<SystemTime>,
+    pub session_token: Option<String>,
 }
 
 impl Optimizer {
@@ -165,6 +165,7 @@ impl Optimizer {
             screen_on: true,
             manual_override: false,
             last_self_write_mtime: None,
+            session_token: None,
         }
     }
 
@@ -505,6 +506,7 @@ impl Optimizer {
     pub fn apply_gaming(&mut self, package: Option<&str>, rule: Option<&AppRule>) {
         let target_label = package.unwrap_or("Manual Performance Mode");
         let api = self.device.effective_sdk();
+        let is_coop = self.config.oem_coop_mode;
         let is_lite = rule.and_then(|r| r.lite_mode).unwrap_or(self.config.lite_mode);
 
         // If transitioning directly from Powersaver (e.g. WebUI Performance button while YouTube was active),
@@ -515,11 +517,19 @@ impl Optimizer {
                     let _ = run_cmd("cmd", &["game", "mode", "standard", &old_pkg], self.dry_run);
                 }
             }
+            if !self.config.force_refresh_rate {
+                self.display.restore(self.dry_run);
+            }
+        }
+        if package.is_none()
+            && (self.snapshot.active_package.is_some() || self.snapshot.intervention_pkg.is_some())
+        {
+            self.reset_active_game_only();
         }
 
         println!(
             "[profile:Gaming{}] Activating for {} on {} ({})",
-            if is_lite { ":Lite" } else { "" },
+            if is_coop { ":OEM-Coop" } else if is_lite { ":Lite" } else { "" },
             target_label,
             self.device.vendor,
             self.device.soc_model
@@ -544,8 +554,8 @@ impl Optimizer {
             let _ = settings_put("global", "animator_duration_scale", "0.0", self.dry_run);
         }
 
-        // 2. FPS-synced display refresh rate (matches explicit game FPS cap to save power/thermals)
-        if self.config.force_refresh_rate {
+        // 2. FPS-synced display refresh rate (deferred to OEM Game Booster in OEM Co-op Mode)
+        if !is_coop && self.config.force_refresh_rate {
             let target_hz = rule.and_then(|r| r.fps).unwrap_or(self.display.max_hz);
             self.display.force_refresh_target(target_hz, self.dry_run);
         }
@@ -576,8 +586,8 @@ impl Optimizer {
             }
         }
 
-        // 5. Android PowerHAL Fixed Performance Mode (skipped in Lite Mode)
-        if !is_lite && self.config.fixed_perf_mode && api >= 30 {
+        // 5. Android PowerHAL Fixed Performance Mode (skipped in Lite Mode or OEM Co-op Mode)
+        if !is_coop && !is_lite && self.config.fixed_perf_mode && api >= 30 {
             match run_cmd(
                 "cmd",
                 &["power", "set-fixed-performance-mode-enabled", "true"],
@@ -592,19 +602,22 @@ impl Optimizer {
         }
 
         // 6. Per-package GameManager intervention FIRST, then mode=performance
+        // (in OEM Co-op Mode, defer GameManager FPS/downscale to built-in Game Space / Ultra Game Mode)
         if let Some(pkg) = package {
-            if api >= 33 {
-                if let Some(r) = rule {
-                    self.apply_game_intervention(pkg, r);
+            if !is_coop {
+                if api >= 33 {
+                    if let Some(r) = rule {
+                        self.apply_game_intervention(pkg, r);
+                    }
                 }
-            }
-            if api >= 31 {
-                if let Err(e) =
-                    run_cmd("cmd", &["game", "mode", "performance", pkg], self.dry_run)
-                {
-                    println!("[warn] cmd game mode performance failed: {}", e);
-                } else {
-                    println!("[profile:Gaming] GameManager mode=performance -> {}", pkg);
+                if api >= 31 {
+                    if let Err(e) =
+                        run_cmd("cmd", &["game", "mode", "performance", pkg], self.dry_run)
+                    {
+                        println!("[warn] cmd game mode performance failed: {}", e);
+                    } else {
+                        println!("[profile:Gaming] GameManager mode=performance -> {}", pkg);
+                    }
                 }
             }
             let _ = run_cmd(
@@ -643,6 +656,12 @@ impl Optimizer {
             if Some(bg_pkg.as_str()) != package {
                 let _ = run_cmd("am", &["make-uid-idle", "--user", "0", bg_pkg], self.dry_run);
             }
+        }
+        // Optional non-destructive GMS Gaming Idle (no-root safe alternative to GMS Doze)
+        if self.config.gms_gaming_idle {
+            let _ = run_cmd("am", &["make-uid-idle", "--user", "0", "com.google.android.gms"], self.dry_run);
+            let _ = run_cmd("am", &["send-trim-memory", "com.google.android.gms", "RUNNING_LOW"], self.dry_run);
+            println!("[profile:Gaming] GMS Gaming Idle applied (non-destructive)");
         }
 
         // 8a. Responsive touch tuning (`touch_game` per-app flag) with clean rollback in restore_gaming_only
@@ -693,7 +712,7 @@ impl Optimizer {
             &format!(
                 "{} • {}{}",
                 target_label,
-                if is_lite { "Lite Perf" } else { "Performance" },
+                if is_coop { "OEM Co-op" } else if is_lite { "Lite Perf" } else { "Performance" },
                 if self.device.vendor == SocVendor::Qualcomm {
                     " (Adreno)"
                 } else {
@@ -732,6 +751,11 @@ impl Optimizer {
             args.push("preset");
             args.push(p.as_str());
         }
+        if let Some(ref tok) = self.session_token {
+            args.push("--es");
+            args.push("token");
+            args.push(tok.as_str());
+        }
         let _ = run_cmd("am", &args, self.dry_run);
     }
 
@@ -750,6 +774,8 @@ impl Optimizer {
 
         if self.config.battery_saver_60hz {
             self.display.lock_60hz(self.dry_run);
+        } else {
+            self.display.restore(self.dry_run);
         }
         if let Some(pkg) = package {
             if self.device.effective_sdk() >= 31 {
@@ -779,6 +805,40 @@ impl Optimizer {
         self.display.restore(self.dry_run);
         self.mode = ProfileMode::Balanced;
         println!("[profile:Balanced] Restored balanced state");
+    }
+
+    /// Safety guard for manual override when the screen turns off: releases PowerHAL fixed-perf
+    /// so the device never overheats in a pocket while keeping manual mode active.
+    pub fn pause_fixed_perf_for_screen_off(&mut self) {
+        if self.snapshot.fixed_perf_applied {
+            let _ = run_cmd(
+                "cmd",
+                &["power", "set-fixed-performance-mode-enabled", "false"],
+                self.dry_run,
+            );
+            self.snapshot.fixed_perf_applied = false;
+            println!("[screen] Manual override + Screen OFF -> paused PowerHAL fixed-perf");
+        }
+    }
+
+    /// Re-enables PowerHAL fixed-perf when waking back into an active manual Gaming session.
+    pub fn resume_fixed_perf_after_screen_on(&mut self) {
+        if self.mode == ProfileMode::Gaming
+            && !self.snapshot.fixed_perf_applied
+            && !self.snapshot.active_rule_lite
+            && !self.thermal_backed_off
+            && self.config.fixed_perf_mode
+            && self.device.effective_sdk() >= 30
+            && run_cmd(
+                "cmd",
+                &["power", "set-fixed-performance-mode-enabled", "true"],
+                self.dry_run,
+            )
+            .is_ok()
+        {
+            self.snapshot.fixed_perf_applied = true;
+            println!("[screen] Manual override + Screen ON -> resumed PowerHAL fixed-perf");
+        }
     }
 
     fn restore_gaming_only(&mut self) {
@@ -820,11 +880,6 @@ impl Optimizer {
                 self.dry_run,
             );
             self.snapshot.fixed_perf_applied = false;
-        }
-
-        if self.snapshot.swapinterval_modified {
-            let _ = setprop("debug.egl.swapinterval", "1", self.dry_run);
-            self.snapshot.swapinterval_modified = false;
         }
 
         if self.snapshot.long_press_captured {
@@ -958,11 +1013,7 @@ impl Optimizer {
                 self.snapshot.fixed_perf_applied = false;
             }
             if self.config.force_refresh_rate && self.display.max_hz > 60 {
-                let step_hz = if self.display.vendor != DisplayVendor::Samsung && self.display.max_hz >= 120 {
-                    90
-                } else {
-                    60
-                };
+                let step_hz = self.display.best_step_down_hz();
                 self.display.force_refresh_target(step_hz, self.dry_run);
             }
             self.thermal_stage = 2;

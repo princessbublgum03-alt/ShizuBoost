@@ -10,4 +10,6 @@ interface IShizuBoostService {
     String readLogs() = 4;
     String readConfig() = 5;
     String saveConfig(String content) = 6;
+    String getSessionToken() = 7;
+    int getWebUiPort() = 8;
 }

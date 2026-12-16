@@ -20,19 +20,14 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 /**
  * Zero-latency hardware/HAL-level Gaming Audio Engine using Android DynamicsProcessing
  * (10-band PreEq + 3-band Multi-Band Compressor + Input Headroom + Brickwall Limiter)
  * on global audio session 0 (priority 100, with frequency-interpolated Equalizer fallback).
- *
- * Features:
- * - Zero placebo: verifies actual AudioEffect creation & enablement, detects OEM control hijack,
- *   and stops itself immediately if the device HAL rejects session-0 effects.
- * - Automatic AudioDeviceCallback re-attach on Speaker <-> Bluetooth / USB-C / 3.5mm switches.
- * - Shizuku Game-Only Auto Mode: listens for `com.shizuboost.AUDIO_GAME_STATE` from the Rust
- *   daemon (UID 2000) and toggles `enabled` in 0 ms without restarting the service.
- * - Android 14-16 safe (`START_NOT_STICKY`, notification Stop action).
  */
 class ShizuBoostAudioService : Service() {
 
@@ -177,6 +172,7 @@ class ShizuBoostAudioService : Service() {
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var dp: DynamicsProcessing? = null
     private var fallbackEq: Equalizer? = null
     private var audioManager: AudioManager? = null
@@ -205,6 +201,7 @@ class ShizuBoostAudioService : Service() {
     private val gameStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != ACTION_GAME_STATE) return
+            if (!ShizuRuntime.isAuthorizedBroadcast(applicationContext, intent)) return
             val inGame = intent.getBooleanExtra(EXTRA_IN_GAME, false)
             val reqPreset = intent.getStringExtra(EXTRA_PRESET)
             inGameState = inGame
@@ -266,14 +263,14 @@ class ShizuBoostAudioService : Service() {
         autoGameOnly = intent?.getBooleanExtra(EXTRA_AUTO_GAME_ONLY, isAutoGameOnly(this))
             ?: isAutoGameOnly(this)
 
-        if (preset == "off") {
+        currentPreset = preset
+        if (!startAsForegroundSafe()) {
+            lastError = ShizuI18n.t(this, "audio_err_fgs")
             shutdownCleanly()
             return START_NOT_STICKY
         }
 
-        currentPreset = preset
-        if (!startAsForegroundSafe()) {
-            lastError = "Не удалось запустить фоновый сервис аудио"
+        if (preset == "off") {
             shutdownCleanly()
             return START_NOT_STICKY
         }
@@ -292,11 +289,31 @@ class ShizuBoostAudioService : Service() {
         isServiceRunning = true
         activePreset = preset
         updateNotification()
+
+        // Sync live inGameState from the daemon in case a game is already running
+        if (autoGameOnly && !ioExecutor.isShutdown) {
+            try {
+                ioExecutor.execute {
+                    val gamingNow = fetchIsGamingNow()
+                    if (gamingNow != null && gamingNow != inGameState) {
+                        inGameState = gamingNow
+                        mainHandler.post {
+                            if (isServiceRunning && currentPreset != "off") {
+                                updateEffectEnabledState()
+                                updateNotification()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(reattachRunnable)
+        ioExecutor.shutdownNow()
         try {
             audioManager?.unregisterAudioDeviceCallback(deviceCallback)
         } catch (_: Throwable) {
@@ -315,6 +332,29 @@ class ShizuBoostAudioService : Service() {
         hasControl = false
         dspCurrentlyEnabled = false
         super.onDestroy()
+    }
+
+    private fun fetchIsGamingNow(): Boolean? {
+        return try {
+            val url = "${ShizuRuntime.baseUrl(applicationContext)}/api/stats"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 600
+                readTimeout = 1000
+                requestMethod = "GET"
+            }
+            try {
+                if (conn.responseCode != 200) return null
+                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                if (json.has("token_required") && !json.optBoolean("token_required", true)) {
+                    ShizuRuntime.clearToken(applicationContext)
+                }
+                json.optString("mode", "") == "Gaming"
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun scheduleReattach() {
@@ -414,7 +454,7 @@ class ShizuBoostAudioService : Service() {
         )
 
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("ShizuBoost Audio (0 мс)")
+            .setContentTitle(ShizuI18n.t(this, "audio_notif_title"))
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(openPending)
@@ -448,8 +488,6 @@ class ShizuBoostAudioService : Service() {
     }
 
     private fun profileFor(preset: String): AudioPresetProfile? = when (preset) {
-        // Shooter / Footsteps: trims sub-bass rumble & nasal low-mids, boosts 2.8-8kHz spatial cues,
-        // compresses loud explosions/gunshots via 3-band MBC so quiet footsteps stand out clearly.
         "footsteps" -> AudioPresetProfile(
             inputGainDb = -2.0f,
             eqGainsDb = floatArrayOf(-3.0f, -2.0f, -1.0f, -0.5f, 0.5f, 3.5f, 4.5f, 3.0f, 1.5f, 0.5f),
@@ -459,7 +497,6 @@ class ShizuBoostAudioService : Service() {
                 MbcBandSpec(2.5f, -26.0f, 3.5f, 2.0f, 65.0f, -65.0f, 1.0f, 0.5f)
             )
         )
-        // Bass / Immersive: tight sub-bass + crisp treble with headroom & brickwall limiter
         "bass" -> AudioPresetProfile(
             inputGainDb = -2.5f,
             eqGainsDb = floatArrayOf(5.0f, 4.0f, 1.5f, 0.0f, 0.0f, 0.5f, 1.5f, 2.0f, 2.5f, 1.5f),
@@ -469,7 +506,6 @@ class ShizuBoostAudioService : Service() {
                 MbcBandSpec(0.5f, -18.0f, 1.6f, 5.0f, 80.0f, -75.0f, 1.0f, 0.0f)
             )
         )
-        // Studio Clarity: cleans up 350Hz boxiness, adds vocal & ambient presence
         "clarity" -> AudioPresetProfile(
             inputGainDb = -1.0f,
             eqGainsDb = floatArrayOf(1.0f, 0.5f, -1.0f, -0.5f, 1.0f, 2.0f, 2.5f, 2.0f, 1.5f, 1.0f),
@@ -487,7 +523,6 @@ class ShizuBoostAudioService : Service() {
         val profile = profileFor(preset) ?: return false
         val wantEnabled = shouldEnableDspNow()
 
-        // Primary Engine: DynamicsProcessing (10-band PreEq + 3-band MBC + Brickwall Limiter)
         var dpError = ""
         val appliedDp = try {
             val config = DynamicsProcessing.Config.Builder(
@@ -529,7 +564,6 @@ class ShizuBoostAudioService : Service() {
             }
             config.setMbcAllChannelsTo(mbc)
 
-            // Brickwall output limiter prevents digital clipping at 0 dBFS
             val limiter = DynamicsProcessing.Limiter(
                 true, true, 0, 1.0f, 60.0f, 15.0f, -1.5f, 0.0f
             )
@@ -549,7 +583,7 @@ class ShizuBoostAudioService : Service() {
             val verified = !wantEnabled || instance.enabled
             if (!verified) {
                 instance.release()
-                dpError = "DynamicsProcessing отклонён HAL"
+                dpError = ShizuI18n.t(this, "audio_err_dp")
                 false
             } else {
                 dp = instance
@@ -566,7 +600,6 @@ class ShizuBoostAudioService : Service() {
 
         if (appliedDp) return true
 
-        // Fallback Engine: Hardware Equalizer with frequency-accurate interpolation
         return try {
             val eq = Equalizer(EFFECT_PRIORITY, 0)
             val bands = eq.numberOfBands.toInt()
@@ -592,7 +625,7 @@ class ShizuBoostAudioService : Service() {
             val verified = !wantEnabled || eq.enabled
             if (!verified) {
                 eq.release()
-                lastError = "HAL заблокировал session 0 ($dpError)"
+                lastError = "${ShizuI18n.t(this, "audio_err_hal")} ($dpError)"
                 activeEngine = "unsupported"
                 false
             } else {
@@ -604,7 +637,7 @@ class ShizuBoostAudioService : Service() {
                 true
             }
         } catch (t: Throwable) {
-            lastError = "HAL не поддерживает session 0: ${t.message ?: dpError}"
+            lastError = "${ShizuI18n.t(this, "audio_err_hal")}: ${t.message ?: dpError}"
             activeEngine = "unsupported"
             false
         }

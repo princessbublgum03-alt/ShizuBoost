@@ -1,8 +1,8 @@
-# ShizuBoost v1.4.0 (Rust + Shizuku | Android 13–17, без Root)
+# ShizuBoost v1.4.1 (Rust + Shizuku | Android 13–17, без Root)
 
 Нативный игровой оптимизатор и безопасный заморозчик приложений на **Rust** (0 внешних крейтов, 16 КБ ELF page alignment для Android 15–17) строго под **Shizuku / беспроводную или USB-отладку (UID 2000, без Root)** для **Qualcomm Snapdragon (Adreno)** и **MediaTek (Dimensity/Helio)**.
 
-## Возможности v1.4.0
+## Возможности v1.4.1
 
 - **Совместимость с Android 13–17 (SDK 33–37+):**
   - Поддержка `preview_sdk`, 16 КБ выравнивания ELF (`-Wl,-z,max-page-size=16384`) и `--user 0` (Private Space / клоны).
@@ -10,7 +10,7 @@
   - Событийный мониторинг `logcat -b events` (`wm_set_resumed_activity`, `power_screen_state`) с проверкой локскрина, фильтром оверлеев Google Play Games / GMS / биллинга и автопереподключением.
 - **Оптимизация под Snapdragon и MediaTek (без Root):**
   - **Snapdragon Updatable Game Driver:** при старте демона регистрирует установленные игры в `updatable_driver_production_opt_in_apps` (до запуска процесса игры, чтобы `GraphicsEnvironment` применил драйвер) и откатывает при выходе демона.
-  - **База 536+ игр (`gamelist.txt`)** + горячая перезагрузка `app_profiles.conf` без перезапуска демона.
+  - **База 564 игр (`gamelist.txt`)** + горячая перезагрузка `app_profiles.conf` без перезапуска демона.
   - **Lite Mode (`lite_mode=true` или `;lite=1`)** — динамическая работа без постоянного `fixed-performance-mode` для снижения нагрева.
   - **GameManager API + PowerHAL + герцовка:** `cmd game set` (с клампингом `--fps` к реальному `max_hz`), `cmd game mode performance`, откат LTPO-герцовки через `settings delete`, двойной Thermal Guard (`thermalservice` + температура батареи), безопасный игровой DND (не выключает пользовательский DND).
 - **Безопасная автозаморозка приложений (метод Hail `pm suspend`):**

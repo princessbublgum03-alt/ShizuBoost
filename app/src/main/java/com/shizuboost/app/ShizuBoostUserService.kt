@@ -19,7 +19,9 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
         private const val CONF_TMP = "$WORK_DIR/app_profiles.conf.tmp"
         private const val GAMELIST_PATH = "$WORK_DIR/gamelist.txt"
         private const val PID_PATH = "$WORK_DIR/shizuboost.pid"
+        private const val TOKEN_PATH = "$WORK_DIR/session.token"
         private const val LOG_PATH = "$WORK_DIR/daemon.log"
+        private const val DEFAULT_WEBUI_PORT = 7878
     }
 
     override fun destroy() {
@@ -35,6 +37,36 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
         if (!pidFile.exists()) return false
         val pid = pidFile.readText().trim().toIntOrNull() ?: return false
         return isShizuBoostPid(pid)
+    }
+
+    override fun getSessionToken(): String {
+        val tokenFile = File(TOKEN_PATH)
+        if (!tokenFile.exists()) return ""
+        return try {
+            tokenFile.readText().trim()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    override fun getWebUiPort(): Int {
+        val confFile = File(CONF_PATH)
+        if (!confFile.exists()) return DEFAULT_WEBUI_PORT
+        return try {
+            for (raw in confFile.readLines()) {
+                val line = raw.substringBefore('#').trim()
+                val idx = line.indexOf('=')
+                if (idx <= 0) continue
+                val key = line.substring(0, idx).trim()
+                if (key.equals("webui_port", ignoreCase = true)) {
+                    val port = line.substring(idx + 1).trim().toIntOrNull()
+                    if (port != null && port in 1024..65535) return port
+                }
+            }
+            DEFAULT_WEBUI_PORT
+        } catch (_: Throwable) {
+            DEFAULT_WEBUI_PORT
+        }
     }
 
     override fun startDaemon(
@@ -74,27 +106,32 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
                 gamelistFile.writeText(gamelistContent)
             }
 
+            // Remove stale PID and token files; the Rust daemon writes fresh ones on startup
+            File(PID_PATH).delete()
+            File(TOKEN_PATH).delete()
+
+            val port = getWebUiPort()
+
             // Detach into its own session via `setsid` (fallback to `nohup`) so closing the APK
             // and unbinding UserService never kills the background Rust daemon on Android 14-17.
-            // Remove stale PID file; the Rust daemon writes its own real PID immediately on startup
-            File(PID_PATH).delete()
             val launchCmd =
                 "if command -v setsid >/dev/null 2>&1; then " +
-                    "setsid '$BIN_PATH' daemon --config '$CONF_PATH' --webui > '$LOG_PATH' 2>&1 </dev/null & " +
+                    "setsid '$BIN_PATH' daemon --config '$CONF_PATH' --webui --require-token > '$LOG_PATH' 2>&1 </dev/null & " +
                     "else " +
-                    "nohup '$BIN_PATH' daemon --config '$CONF_PATH' --webui > '$LOG_PATH' 2>&1 </dev/null & " +
+                    "nohup '$BIN_PATH' daemon --config '$CONF_PATH' --webui --require-token > '$LOG_PATH' 2>&1 </dev/null & " +
                     "fi"
             val code = execShell(launchCmd)
             if (code != 0) {
                 return "ERR: failed to launch daemon (exit=$code)"
             }
 
-            // Wait up to 3.5s for the Rust WebUI port (127.0.0.1:7878) to bind before returning OK
-            val portReady = waitForLocalPort(7878, timeoutMs = 3500)
+            // Wait up to 3.5s for the Rust WebUI port to bind before returning OK
+            val portReady = waitForLocalPort(port, timeoutMs = 3500)
             if (isDaemonRunning() && portReady) {
                 "OK"
             } else if (isDaemonRunning()) {
-                "OK"
+                val tail = readLogs()
+                "ERR: daemon running, but WebUI port $port did not bind:\n$tail"
             } else {
                 val tail = readLogs()
                 "ERR: daemon exited early:\n$tail"
@@ -115,11 +152,11 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
 
     override fun readLogs(): String {
         val logFile = File(LOG_PATH)
-        if (!logFile.exists()) return "Логов пока нет."
+        if (!logFile.exists()) return "No logs yet."
         return try {
             logFile.readLines().takeLast(60).joinToString("\n")
         } catch (t: Throwable) {
-            "Не удалось прочитать логи: ${t.message}"
+            "Failed to read logs: ${t.message}"
         }
     }
 
@@ -128,7 +165,7 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
         if (!confFile.exists()) return ""
         return try {
             confFile.readText()
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             ""
         }
     }
@@ -182,6 +219,7 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
             }
             pidFile.delete()
         }
+        File(TOKEN_PATH).delete()
     }
 
     private fun execShell(cmd: String): Int {

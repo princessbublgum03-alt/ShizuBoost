@@ -17,12 +17,13 @@ pub struct DisplaySnapshot {
     pub captured: bool,
     pub peak_hz: Option<String>,
     pub min_hz: Option<String>,
-    pub vendor_key: Option<(String, String, Option<String>)>, // (namespace, key, old_value_or_null)
+    pub vendor_key: Option<(String, String, Option<String>)>,
 }
 
 pub struct DisplayController {
     pub vendor: DisplayVendor,
     pub max_hz: u32,
+    pub supported_hz: Vec<u32>,
     pub snapshot: DisplaySnapshot,
 }
 
@@ -43,11 +44,31 @@ impl DisplayController {
             DisplayVendor::GenericAosp
         };
 
-        let max_hz = detect_max_refresh_rate().unwrap_or(60);
+        let (max_hz, supported_hz) = detect_refresh_rates();
         Self {
             vendor,
             max_hz,
+            supported_hz,
             snapshot: DisplaySnapshot::default(),
+        }
+    }
+
+    /// Selects a real panel-supported intermediate refresh rate for Thermal Guard Stage 2
+    /// (e.g. 90Hz only when the panel actually advertises a 90Hz mode, otherwise 60Hz).
+    pub fn best_step_down_hz(&self) -> u32 {
+        if self.vendor == DisplayVendor::Samsung || self.max_hz <= 60 {
+            return 60;
+        }
+        // Prefer the highest supported rate strictly below max_hz (typically 90Hz on 120/144Hz panels)
+        if let Some(&hz) = self
+            .supported_hz
+            .iter()
+            .rev()
+            .find(|&&r| r >= 60 && r < self.max_hz)
+        {
+            hz
+        } else {
+            60
         }
     }
 
@@ -70,8 +91,6 @@ impl DisplayController {
                 "refresh_rate_mode".to_string(),
                 settings_get("secure", "refresh_rate_mode"),
             )),
-            // ColorOS/RealmeUI/OriginOS 13-17 reliably honor AOSP peak/min_refresh_rate without
-            // inverted 60<->120Hz OEM key regressions.
             DisplayVendor::Oplus | DisplayVendor::VivoIqoo => None,
             DisplayVendor::Transsion => Some((
                 "system".to_string(),
@@ -80,11 +99,6 @@ impl DisplayController {
             )),
             DisplayVendor::GenericAosp => None,
         };
-    }
-
-    /// Forces highest detected panel refresh rate for Gaming profile.
-    pub fn force_high_refresh(&mut self, dry_run: bool) {
-        self.force_refresh_target(self.max_hz, dry_run);
     }
 
     /// Forces a specific target refresh rate (clamped to 60..=max_hz) so 60fps-capped games
@@ -189,12 +203,19 @@ fn restore_setting(namespace: &str, key: &str, original: Option<String>, dry_run
 
 /// Self-healing display probe: prefers `DisplayModeRecord` / `Mode{` lines and excludes
 /// `vsyncRate=` so internal 240Hz touch/vsync clocks cannot inflate a 120Hz panel.
-pub fn detect_max_refresh_rate() -> Option<u32> {
-    let out = run_cmd("dumpsys", &["display"], false).ok()?;
-    let mut mode_best: u32 = 0;
+/// Returns `(max_hz, sorted_unique_supported_rates)`.
+pub fn detect_refresh_rates() -> (u32, Vec<u32>) {
+    match run_cmd("dumpsys", &["display"], false) {
+        Ok(out) => parse_refresh_rates(&out),
+        Err(_) => (60, vec![60]),
+    }
+}
+
+fn parse_refresh_rates(dumpsys_out: &str) -> (u32, Vec<u32>) {
+    let mut mode_rates: Vec<u32> = Vec::new();
     let mut fallback_best: u32 = 60;
 
-    for line in out.lines() {
+    for line in dumpsys_out.lines() {
         let is_mode_line = line.contains("DisplayModeRecord") || line.contains("Mode{");
         for token in line.split(|c: char| c == ',' || c == ' ' || c == '}' || c == ')') {
             let t = token.trim();
@@ -205,8 +226,8 @@ pub fn detect_max_refresh_rate() -> Option<u32> {
                 if let Ok(fps) = val.parse::<f32>() {
                     let rounded = fps.round() as u32;
                     if (60..=240).contains(&rounded) {
-                        if is_mode_line && rounded > mode_best {
-                            mode_best = rounded;
+                        if is_mode_line {
+                            mode_rates.push(rounded);
                         }
                         if rounded > fallback_best {
                             fallback_best = rounded;
@@ -216,9 +237,28 @@ pub fn detect_max_refresh_rate() -> Option<u32> {
             }
         }
     }
-    Some(if mode_best >= 60 {
-        mode_best
+
+    mode_rates.sort_unstable();
+    mode_rates.dedup();
+    if let Some(&best) = mode_rates.last() {
+        (best.max(60), mode_rates)
     } else {
-        fallback_best
-    })
+        (fallback_best, vec![fallback_best])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_supported_modes_without_vsync_inflation() {
+        let sample = r#"
+DisplayModeRecord{mMode=Mode{id=1, width=1080, height=2400, fps=60.000004, vsyncRate=240.0}}
+DisplayModeRecord{mMode=Mode{id=2, width=1080, height=2400, fps=120.00001, vsyncRate=240.0}}
+"#;
+        let (max_hz, rates) = parse_refresh_rates(sample);
+        assert_eq!(max_hz, 120);
+        assert_eq!(rates, vec![60, 120]);
+    }
 }

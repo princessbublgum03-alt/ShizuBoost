@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Localhost-only WebView connection to the Rust daemon (127.0.0.1:7878) -->
+    <!-- Localhost-only WebView connection to the Rust daemon (127.0.0.1:<port>) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Used to display real app names & auto-detect Android CATEGORY_GAME apps in the Games tab -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- Required on Android 13+ (targetSdk 35) for foreground service notifications & Stop actions -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Native 0-ms hardware/HAL gaming audio effects (DynamicsProcessing on session 0) -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- RedMagic-style centered Crosshair & Mini-HUD overlay (No-Root) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
@@ -38,10 +41,15 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
-        <!-- RedMagic-style Crosshair & Floating Mini-HUD Overlay Service -->
+        <!-- RedMagic-style Crosshair & Floating Mini-HUD Overlay Foreground Service -->
         <service
             android:name=".ShizuBoostOverlayService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Gaming crosshair and live telemetry mini-HUD overlay" />
+        </service>
 
         <!-- Quick Settings Tile for 1-tap Performance / Balanced toggle from notification shade -->
         <service

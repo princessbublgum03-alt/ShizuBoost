@@ -29,7 +29,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.4.0-7C6EE6?style=flat-square" alt="Version 1.4.0">
+  <img src="https://img.shields.io/badge/version-1.4.1-7C6EE6?style=flat-square" alt="Version 1.4.1">
   <img src="https://img.shields.io/badge/platform-Android%2013%E2%80%9317-299D83?style=flat-square" alt="Android 13–17">
   <img src="https://img.shields.io/badge/architecture-ARM64-D18A42?style=flat-square" alt="ARM64">
   <img src="https://img.shields.io/badge/root-not%20required-299D83?style=flat-square" alt="Root not required">
@@ -121,9 +121,33 @@ The CI workflow contains the reference NDK linker configuration and build comman
 
 The Rust daemon is designed to continue running after the main screen is closed, subject to Android and Shizuku lifecycle restrictions.
 
+## What's changed (1.4.0 → 1.4.1)
+
+### Security & Authentication
+- **Per-session local API token (`--require-token`).** The Rust daemon now generates a random per-session token stored with `0600` permissions and requires `X-ShizuBoost-Token` on all mutating `POST` requests as well as `AUDIO_GAME_STATE` broadcasts, preventing unauthorized local apps from spoofing game state or triggering daemon actions.
+- **Automatic token synchronization.** `ShizuRuntime` syncs the active port and token across `MainActivity`, `ShizuBoostTileService`, `ShizuBoostAudioService`, and `ShizuBoostOverlayService`, and automatically clears stale tokens when the daemon is started without `--require-token` (e.g., via `run_shizuku.sh`).
+
+### Stability & Bug Fixes
+- **Android 12–16 FGS crash prevention.** `ShizuBoostOverlayService` and `ShizuBoostAudioService` now always satisfy Android's foreground-service start contract before any early exit, preventing `ForegroundServiceDidNotStartInTimeException`.
+- **Android 13+ notification permission.** Added `POST_NOTIFICATIONS` permission declaration and runtime request flow so foreground service controls and Stop actions remain visible on Android 13–17.
+- **Safe daemon lifecycle & PID verification.** Daemon stop routines (`ShizuBoostUserService`, `main.rs`, `run_shizuku.sh`) verify `/proc/<pid>/cmdline` before sending signals, clean up `shizuboost.pid` and `session.token` on exit, and wait for the WebUI TCP port to bind before reporting ready.
+- **Safe config import & atomic writes.** `POST /api/config/import` validates that uploaded text is a plausible ShizuBoost config before overwriting `app_profiles.conf`; config writes are serialized with `CONFIG_IO_LOCK` and insert new keys cleanly under `[general]`.
+- **WebView file picker, clipboard & custom port support.** Added `WebChromeClient.onShowFileChooser` for backup file import, native `ClipboardBridge`, dynamic `webui_port` resolution across all Android components, and initial `/api/stats` game-state sync for Overlay and Audio services.
+- **Release build & CI hardening.** Added persistent release keystore support via environment variables in `app/build.gradle.kts`, fixed `cargo test` in CI, and verified `proguard-rules.pro` rules for all `@JavascriptInterface` bridges.
+
+### No-Root Additions
+- **Expanded game database (`gamelist.txt`).** Grew from 535 to **564 games** (+29 titles including Zenless Zone Zero, Wuthering Waves, Delta Force, Arena Breakout, Warframe, Tower of Fantasy, and more), plus **81 readable game labels** in the WebUI.
+- **Optional GMS Gaming Idle (`gms_gaming_idle`).** Non-destructive no-root toggle (`am make-uid-idle` + `send-trim-memory RUNNING_LOW` for `com.google.android.gms` during active gameplay, disabled by default).
+- **OEM Co-op Mode (`oem_coop_mode`).** Companion mode designed to work alongside built-in phone Game Boosters (RedMagic Game Space, iQOO/vivo Ultra Game Mode, Xiaomi Game Turbo, OnePlus/OPPO Games, Samsung Game Booster, ASUS Armoury Crate, Black Shark, Lenovo Legion): defers Hz, PowerHAL, and GameManager to the OEM booster while protecting its packages/overlays and keeping ShizuBoost's background app freezing, network guard, RAM trim, ART cancel, audio DSP, and mini-HUD active.
+- **REDMAGIC Hardware Switch support.** Automatically detects the physical red switch (`gcs_need_kill_game_launcher`) on REDMAGIC devices (zero overhead on other phones) to toggle ShizuBoost Performance/Co-op mode in sync with the switch.
+- **Battery Optimization Exemption shortcut.** One-tap WebUI prompt (`ShizuBattery`) to exempt ShizuBoost from aggressive OEM background killing.
+
+### Localization
+- **8 full languages with 100% key parity.** Expanded both the native Android UI (`ShizuI18n.kt`, 50 keys) and WebUI (`webui.rs`, 165 keys) to **English, Russian, Spanish, Portuguese, Indonesian, Turkish, Simplified Chinese, and Hindi**, removing remaining hardcoded Russian strings.
+
 ## Project status
 
-**Current project version: 1.4.0**
+**Current project version: 1.4.1**
 
 ShizuBoost is intended for ARM64 Android devices. Validate device-dependent features on your own model and firmware. System controls can differ significantly between manufacturers, and some may be unavailable even when the Android version is supported.
 

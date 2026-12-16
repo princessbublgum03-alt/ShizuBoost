@@ -16,17 +16,20 @@ use shell::{getprop, run_cmd};
 use soc::{DeviceInfo, PrivilegeLevel};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PID_FILE: &str = "/data/local/tmp/shizuboost/shizuboost.pid";
+const TOKEN_FILE: &str = "/data/local/tmp/shizuboost/session.token";
 
 fn print_usage() {
     println!(
-        "ShizuBoost v1.4.0 - Shizuku (UID 2000, No-Root) Graphics, ANGLE & Game Optimizer (Android 13-17)
+        "ShizuBoost v{} - Shizuku (UID 2000, No-Root) Graphics, ANGLE & Game Optimizer (Android 13-17)
 
 USAGE:
     shizuboost stats | -s [--json]
@@ -36,9 +39,10 @@ USAGE:
     shizuboost freeze <package_name> [--dry-run]
     shizuboost unfreeze [package_name] [--dry-run]
     shizuboost launch <package_name> [--dry-run]
-    shizuboost daemon [--config <path>] [--webui] [--dry-run]
+    shizuboost daemon [--config <path>] [--webui] [--require-token] [--dry-run]
     shizuboost save-logs
-    shizuboost clean <tweaks|config|all> [--config <path>] [--dry-run]"
+    shizuboost clean <tweaks|config|all> [--config <path>] [--dry-run]",
+        VERSION
     );
 }
 
@@ -51,6 +55,7 @@ fn main() {
 
     let mut dry_run = false;
     let mut enable_webui = false;
+    let mut require_token = false;
     let mut json_output = false;
     let mut stream_ms: Option<u64> = None;
     let mut config_path: Option<PathBuf> = None;
@@ -65,6 +70,10 @@ fn main() {
             }
             "--webui" => {
                 enable_webui = true;
+                i += 1;
+            }
+            "--require-token" => {
+                require_token = true;
                 i += 1;
             }
             "--json" => {
@@ -128,7 +137,7 @@ fn main() {
                 let shared = Arc::new(Mutex::new(Optimizer::new(device, config, dry_run)));
                 println!("{}", webui::build_stats_json(&shared));
             } else {
-                let max_hz = display::detect_max_refresh_rate().unwrap_or(60);
+                let (max_hz, _) = display::detect_refresh_rates();
                 device.print_summary(max_hz);
             }
         }
@@ -220,10 +229,10 @@ fn main() {
                     remove_config_file(config_path.as_ref(), dry_run);
                 }
                 "all" => {
-                    let _ = run_cmd("pkill", &["-TERM", "-f", "shizuboost daemon"], dry_run);
-                    thread::sleep(Duration::from_millis(800));
+                    stop_running_daemon_by_pidfile(dry_run);
                     if !dry_run {
                         let _ = fs::remove_file(PID_FILE);
+                        let _ = fs::remove_file(TOKEN_FILE);
                     }
                     opt.freezer.recover_leftover_frozen(dry_run);
                     opt.shutdown_cleanup();
@@ -239,25 +248,41 @@ fn main() {
         "daemon" => {
             warn_if_unprivileged(&device, dry_run);
             signals::install_handlers();
+            let session_token = if require_token {
+                let tok = generate_session_token();
+                if !dry_run {
+                    write_private_token(TOKEN_FILE, &tok);
+                }
+                Some(tok)
+            } else {
+                None
+            };
             if !dry_run {
-                if let Some(parent) = std::path::Path::new(PID_FILE).parent() {
+                if let Some(parent) = Path::new(PID_FILE).parent() {
                     let _ = fs::create_dir_all(parent);
                 }
                 let _ = fs::write(PID_FILE, format!("{}\n", process::id()));
             }
             let webui_port = config.webui_port;
             let mut opt = Optimizer::new(device, config, dry_run);
+            opt.session_token = session_token.clone();
             opt.device.print_summary(opt.display.max_hz);
             opt.apply_startup_graphics_hints();
             let shared = Arc::new(Mutex::new(opt));
 
             if enable_webui {
-                webui::spawn_webui_server(Arc::clone(&shared), webui_port, config_path.clone());
+                webui::spawn_webui_server(
+                    Arc::clone(&shared),
+                    webui_port,
+                    config_path.clone(),
+                    session_token,
+                );
             }
 
             let res = monitor::run_daemon(shared, config_path);
             if !dry_run {
                 let _ = fs::remove_file(PID_FILE);
+                let _ = fs::remove_file(TOKEN_FILE);
             }
             if let Err(e) = res {
                 eprintln!("Daemon error: {}", e);
@@ -272,6 +297,69 @@ fn main() {
     }
 }
 
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 16];
+    let ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !ok {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = process::id() as u128;
+        let mixed = nanos ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        bytes = mixed.to_le_bytes();
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn write_private_token(path: &str, token: &str) {
+    if let Some(parent) = Path::new(path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(path, format!("{}\n", token)).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn stop_running_daemon_by_pidfile(dry_run: bool) {
+    if dry_run {
+        println!("[dry-run] stop daemon via {}", PID_FILE);
+        return;
+    }
+    let pid_str = match fs::read_to_string(PID_FILE) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return,
+    };
+    let pid = match pid_str.parse::<u32>() {
+        Ok(p) if p > 1 && p != process::id() => p,
+        _ => return,
+    };
+    let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+    let cmd_str = String::from_utf8_lossy(&cmdline);
+    if !cmd_str.contains("shizuboost") {
+        return;
+    }
+    let pid_arg = pid.to_string();
+    let _ = run_cmd("kill", &["-TERM", &pid_arg], false);
+    for _ in 0..15 {
+        thread::sleep(Duration::from_millis(150));
+        if !Path::new(&format!("/proc/{}", pid)).exists() {
+            return;
+        }
+    }
+    let _ = run_cmd("kill", &["-KILL", &pid_arg], false);
+}
+
 fn export_bugreport(device: &DeviceInfo) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -283,7 +371,7 @@ fn export_bugreport(device: &DeviceInfo) {
         .unwrap_or_else(|_| "(no daemon.log found)".to_string());
 
     let report = format!(
-        "=== ShizuBoost v1.4.0 Diagnostic Report ===\n\
+        "=== ShizuBoost v{} Diagnostic Report ===\n\
          Privilege   : {}\n\
          Chipset     : {} ({})\n\
          Platform    : {} | Topology: {}\n\
@@ -291,6 +379,7 @@ fn export_bugreport(device: &DeviceInfo) {
          Fingerprint : {}\n\
          Kernel      : {}\n\n\
          === Daemon Log ===\n{}\n",
+        VERSION,
         device.privilege,
         device.vendor,
         device.soc_model,

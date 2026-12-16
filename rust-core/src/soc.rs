@@ -3,6 +3,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SocVendor {
     Qualcomm,
@@ -137,7 +139,6 @@ impl DeviceInfo {
         }
     }
 
-    /// Effective API level accounting for Android 16/17 developer preview builds.
     pub fn effective_sdk(&self) -> u32 {
         if self.preview_sdk > 0 {
             self.sdk.saturating_add(1)
@@ -155,7 +156,10 @@ impl DeviceInfo {
     }
 
     pub fn print_summary(&self, max_hz: u32) {
-        println!("=== ShizuBoost v1.4.0 (Android 13-17 | Shizuku UID 2000) ===");
+        println!(
+            "=== ShizuBoost v{} (Android 13-17 | Shizuku UID 2000) ===",
+            VERSION
+        );
         println!("Privilege : {}", self.privilege);
         println!("Device    : {}", self.manufacturer);
         println!("Android   : {}", self.android_label());
@@ -207,9 +211,6 @@ impl DeviceInfo {
     }
 }
 
-/// Dynamically inspects `/sys/devices/system/cpu/cpufreq/policy*` and `related_cpus`
-/// so modern layouts (e.g. 2+6 Snapdragon 8 Elite, 1+5+2 8 Gen 3, 1+3+4 Dimensity 9400)
-/// are reported accurately without hardcoded cluster assumptions.
 fn detect_cpu_topology() -> String {
     let base = Path::new("/sys/devices/system/cpu/cpufreq");
     let entries = match fs::read_dir(base) {
@@ -251,6 +252,14 @@ fn detect_cpu_topology() -> String {
     }
 }
 
+fn is_qualcomm_sm_code(model: &str) -> bool {
+    if let Some(rest) = model.strip_prefix("sm") {
+        rest.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+    } else {
+        false
+    }
+}
+
 fn classify_vendor(
     manufacturer: &str,
     model: &str,
@@ -263,7 +272,7 @@ fn classify_vendor(
         || manufacturer.contains("qualcomm")
         || hardware.contains("qcom")
         || !qti_name.is_empty()
-        || model.starts_with("sm")
+        || is_qualcomm_sm_code(model)
         || model.starts_with("sdm")
         || model.starts_with("msm")
         || matches!(
@@ -398,7 +407,6 @@ pub fn thermal_label(level: u32) -> &'static str {
 }
 
 pub fn read_battery_telemetry() -> Option<BatteryTelemetry> {
-    // Fast zero-fork path (~0.05ms): read sysfs directly when readable under UID 2000
     if let Ok(cap_raw) = fs::read_to_string("/sys/class/power_supply/battery/capacity") {
         if let Ok(level) = cap_raw.trim().parse::<u32>() {
             let temp_c = fs::read_to_string("/sys/class/power_supply/battery/temp")
@@ -486,7 +494,6 @@ pub fn read_gpu_busy_percent(vendor: &SocVendor) -> Option<u32> {
     }
 }
 
-/// Detects an OEM/Google Updatable Production GPU Driver package via `ro.gfx.driver.0` / `ro.gfx.driver.1`.
 fn detect_updatable_driver_pkg() -> Option<String> {
     for prop in ["ro.gfx.driver.0", "ro.gfx.driver.1"] {
         let val = getprop(prop);
@@ -498,7 +505,6 @@ fn detect_updatable_driver_pkg() -> Option<String> {
     None
 }
 
-/// Checks whether Android ANGLE (OpenGL ES over Vulkan) driver packages or system properties are present.
 fn detect_angle_support() -> bool {
     if getprop("ro.gfx.angle.supported").eq_ignore_ascii_case("true") {
         return true;
@@ -516,18 +522,14 @@ fn detect_angle_support() -> bool {
     false
 }
 
-/// Detects the exact GPU renderer string (e.g. `Adreno (TM) 740`, `Mali-G720`, `Xclipse 940`)
-/// from `dumpsys SurfaceFlinger` `GLES:` header with fallbacks to `ro.hardware.vulkan` / `egl`.
 fn detect_gpu_model() -> String {
     if let Ok(out) = run_cmd("dumpsys", &["SurfaceFlinger"], false) {
         for line in out.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("GLES:") {
-                // Format: "GLES: Vendor, Renderer, OpenGL ES ..."
                 let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
                 if parts.len() >= 2 && !parts[1].is_empty() {
                     let renderer = parts[1].trim();
-                    // Handle "Samsung Electronics Co., Ltd., ANGLE (...)" where vendor has a comma
                     if renderer.eq_ignore_ascii_case("Ltd.") && parts.len() >= 3 && !parts[2].is_empty() {
                         return parts[2].trim().to_string();
                     }
@@ -546,14 +548,32 @@ fn detect_gpu_model() -> String {
     "Unknown GPU".to_string()
 }
 
-/// Guards against software Vulkan emulators (`pastel`, `swiftshader`, `lavapipe`, `ranchu`, `goldfish`)
+/// Guards against software Vulkan/EGL emulators (`pastel`, `swiftshader`, `lavapipe`, `ranchu`, `goldfish`, `emulation`)
 /// before allowing `debug.hwui.renderer=skiavk`.
 fn detect_hardware_vulkan() -> bool {
     let vk = getprop("ro.hardware.vulkan").to_lowercase();
-    for bad in ["pastel", "swiftshader", "lvp", "lavapipe", "ranchu", "goldfish"] {
-        if vk.contains(bad) {
+    let egl = getprop("ro.hardware.egl").to_lowercase();
+    for bad in ["pastel", "swiftshader", "lvp", "lavapipe", "ranchu", "goldfish", "emulation"] {
+        if vk.contains(bad) || egl.contains(bad) {
             return false;
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samsung_model_not_misclassified_as_qualcomm() {
+        let v = classify_vendor("samsung", "sm-s928b", "s5e9945", "s5e9945", "s5e9945", "");
+        assert_eq!(v, SocVendor::Exynos);
+    }
+
+    #[test]
+    fn snapdragon_sm_code_detected_as_qualcomm() {
+        let v = classify_vendor("", "sm8550", "kalama", "qcom", "", "");
+        assert_eq!(v, SocVendor::Qualcomm);
+    }
 }

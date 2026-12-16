@@ -1,10 +1,15 @@
 package com.shizuboost.app
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -28,10 +33,11 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 /**
- * RedMagic-inspired Gaming Overlay Service (No-Root, zero memory injection):
+ * RedMagic-inspired Gaming Overlay Foreground Service (No-Root, zero memory injection):
  * 1) Non-touchable centered Crosshair Overlay (dot / cross / circle_dot, 4 colors, 3 sizes)
- * 2) Draggable Floating Mini-HUD pill showing Mode, Battery °C, and Max Hz from 127.0.0.1:7878
- * 3) Optional "Games Only" mode driven by the Rust Shizuku daemon (`com.shizuboost.AUDIO_GAME_STATE`).
+ * 2) Draggable Floating Mini-HUD pill showing Mode, Battery °C, and Max Hz from local daemon
+ * 3) Optional "Games Only" mode driven by the Rust Shizuku daemon (`com.shizuboost.AUDIO_GAME_STATE`)
+ *    with initial `/api/stats` sync so enabling overlay mid-game works immediately.
  */
 class ShizuBoostOverlayService : Service() {
 
@@ -43,6 +49,10 @@ class ShizuBoostOverlayService : Service() {
         const val KEY_SIZE = "size"
         const val KEY_HUD = "hud"
         const val KEY_GAME_ONLY = "game_only"
+
+        const val ACTION_STOP = "com.shizuboost.OVERLAY_STOP"
+        private const val CHANNEL_ID = "shizuboost_overlay_channel"
+        private const val NOTIF_ID = 7880
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -97,7 +107,7 @@ class ShizuBoostOverlayService : Service() {
                 false
             } else {
                 try {
-                    context.startService(intent)
+                    context.startForegroundService(intent)
                     true
                 } catch (_: Throwable) {
                     false
@@ -127,8 +137,10 @@ class ShizuBoostOverlayService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 ShizuBoostAudioService.ACTION_GAME_STATE -> {
+                    if (!ShizuRuntime.isAuthorizedBroadcast(applicationContext, intent)) return
                     inGameState = intent.getBooleanExtra(ShizuBoostAudioService.EXTRA_IN_GAME, false)
                     refreshVisibility()
+                    updateNotification()
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
@@ -182,8 +194,22 @@ class ShizuBoostOverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_CROSSHAIR, false)
+                .putBoolean(KEY_HUD, false)
+                .apply()
+            shutdownCleanly()
+            return START_NOT_STICKY
+        }
+
+        if (!startAsForegroundSafe()) {
+            shutdownCleanly()
+            return START_NOT_STICKY
+        }
+
         if (!canDraw(this)) {
-            stopSelf()
+            shutdownCleanly()
             return START_NOT_STICKY
         }
         val p = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -195,7 +221,7 @@ class ShizuBoostOverlayService : Service() {
         gameOnly = p.getBoolean(KEY_GAME_ONLY, false)
 
         if (!crosshairEnabled && !hudEnabled) {
-            stopSelf()
+            shutdownCleanly()
             return START_NOT_STICKY
         }
 
@@ -203,6 +229,27 @@ class ShizuBoostOverlayService : Service() {
         screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
         isRunning = true
         syncViews()
+        updateNotification()
+
+        // Sync initial inGameState directly from the Rust daemon so enabling overlay mid-game
+        // (or when AudioService is off) works immediately without waiting for the next broadcast.
+        if (gameOnly && !ioExecutor.isShutdown) {
+            try {
+                ioExecutor.execute {
+                    val gamingNow = fetchIsGamingNow()
+                    if (gamingNow != null && gamingNow != inGameState) {
+                        inGameState = gamingNow
+                        mainHandler.post {
+                            if (isRunning) {
+                                refreshVisibility()
+                                updateNotification()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
         return START_NOT_STICKY
     }
 
@@ -220,6 +267,95 @@ class ShizuBoostOverlayService : Service() {
         removeCrosshair()
         removeHud()
         super.onDestroy()
+    }
+
+    private fun shutdownCleanly() {
+        isRunning = false
+        removeCrosshair()
+        removeHud()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+        stopSelf()
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "ShizuBoost Gaming Overlay",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setShowBadge(false)
+                setSound(null, null)
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        ensureNotificationChannel()
+
+        val statusText = if (gameOnly && !inGameState) {
+            ShizuI18n.t(this, "overlay_notif_waiting")
+        } else {
+            ShizuI18n.t(this, "overlay_notif_active")
+        }
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            11,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = Intent(this, ShizuBoostOverlayService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            12,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(ShizuI18n.t(this, "overlay_notif_title"))
+            .setContentText(statusText)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentIntent(openPending)
+            .addAction(
+                Notification.Action.Builder(null, ShizuI18n.t(this, "audio_off"), stopPending).build()
+            )
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun startAsForegroundSafe(): Boolean {
+        return try {
+            val notif = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun updateNotification() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification())
+        } catch (_: Throwable) {
+        }
     }
 
     private fun shouldShowNow(): Boolean = screenInteractive && (!gameOnly || inGameState)
@@ -366,9 +502,33 @@ class ShizuBoostOverlayService : Service() {
         hudParams = null
     }
 
+    private fun fetchIsGamingNow(): Boolean? {
+        return try {
+            val url = "${ShizuRuntime.baseUrl(applicationContext)}/api/stats"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 600
+                readTimeout = 1000
+                requestMethod = "GET"
+            }
+            try {
+                if (conn.responseCode != 200) return null
+                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                if (json.has("token_required") && !json.optBoolean("token_required", true)) {
+                    ShizuRuntime.clearToken(applicationContext)
+                }
+                json.optString("mode", "") == "Gaming"
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun fetchHudText(): String {
         return try {
-            val conn = (URL("http://127.0.0.1:7878/api/stats").openConnection() as HttpURLConnection).apply {
+            val url = "${ShizuRuntime.baseUrl(applicationContext)}/api/stats"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 600
                 readTimeout = 1000
                 requestMethod = "GET"

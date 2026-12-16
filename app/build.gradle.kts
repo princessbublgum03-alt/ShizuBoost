@@ -11,11 +11,23 @@ android {
         applicationId = "com.shizuboost.app"
         minSdk = 33
         targetSdk = 35
-        versionCode = 140
-        versionName = "1.4.0"
+        versionCode = 141
+        versionName = "1.4.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("KEYSTORE_FILE")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("KEY_PASSWORD") ?: ""
+            }
         }
     }
 
@@ -23,8 +35,10 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Sign release builds with debug keystore by default so GitHub Actions APKs install out of the box
-            signingConfig = signingConfigs.getByName("debug")
+            // Use persistent release keystore when configured (e.g. GitHub Secrets) so APKs
+            // update cleanly in place; fall back to debug keystore for local ad-hoc builds.
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

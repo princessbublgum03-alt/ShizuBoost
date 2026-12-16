@@ -10,15 +10,23 @@ import java.util.concurrent.Executors
 
 /**
  * Android Quick Settings Tile for 1-tap Performance <-> Balanced switching over any game
- * directly via the local Rust daemon (127.0.0.1:7878).
+ * directly via the local Rust daemon (127.0.0.1:<port>).
  */
 class ShizuBoostTileService : TileService() {
 
     private val executor = Executors.newSingleThreadExecutor()
 
+    private fun runSafe(task: () -> Unit) {
+        if (executor.isShutdown) return
+        try {
+            executor.execute(task)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onStartListening() {
         super.onStartListening()
-        executor.execute {
+        runSafe {
             val status = fetchStatus()
             updateTileState(status?.first, status?.second ?: false)
         }
@@ -26,11 +34,11 @@ class ShizuBoostTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        executor.execute {
+        runSafe {
             val current = fetchStatus()
             if (current == null) {
                 updateTileState(null, false)
-                return@execute
+                return@runSafe
             }
             val next = if (current.first == "Gaming") "balanced" else "gaming"
             val ok = postProfile(next)
@@ -53,7 +61,8 @@ class ShizuBoostTileService : TileService() {
 
     private fun fetchStatus(): Pair<String, Boolean>? {
         return try {
-            val conn = (URL("http://127.0.0.1:7878/api/stats").openConnection() as HttpURLConnection).apply {
+            val url = "${ShizuRuntime.baseUrl(applicationContext)}/api/stats"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 800
                 readTimeout = 1500
                 requestMethod = "GET"
@@ -62,6 +71,9 @@ class ShizuBoostTileService : TileService() {
                 if (conn.responseCode != 200) return null
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val json = JSONObject(body)
+                if (json.has("token_required") && !json.optBoolean("token_required", true)) {
+                    ShizuRuntime.clearToken(applicationContext)
+                }
                 Pair(json.optString("mode", "Balanced"), json.optBoolean("manual_override", false))
             } finally {
                 conn.disconnect()
@@ -73,11 +85,16 @@ class ShizuBoostTileService : TileService() {
 
     private fun postProfile(profile: String): Boolean {
         return try {
-            val conn = (URL("http://127.0.0.1:7878/api/profile/$profile").openConnection() as HttpURLConnection).apply {
+            val url = "${ShizuRuntime.baseUrl(applicationContext)}/api/profile/$profile"
+            val token = ShizuRuntime.getToken(applicationContext)
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 1000
                 readTimeout = 6000
                 requestMethod = "POST"
                 setRequestProperty("X-ShizuBoost", "1")
+                if (token.isNotEmpty()) {
+                    setRequestProperty("X-ShizuBoost-Token", token)
+                }
                 doOutput = false
             }
             try {

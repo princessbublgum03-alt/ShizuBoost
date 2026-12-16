@@ -4,12 +4,14 @@ import android.content.Context
 import java.util.Locale
 
 /**
- * Zero-bloat 4-language localization helper (Russian, English, Simplified Chinese, Hindi)
+ * Zero-bloat 8-language localization helper
+ * (English, Russian, Spanish, Portuguese, Indonesian, Turkish, Simplified Chinese, Hindi)
  * with automatic Android system locale detection and optional manual override.
  */
 object ShizuI18n {
     private const val PREFS = "shizuboost_prefs"
     private const val KEY_LANG = "lang"
+    private val SUPPORTED = setOf("en", "ru", "es", "pt", "id", "tr", "zh", "hi")
 
     fun getSavedSetting(context: Context): String {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -17,10 +19,8 @@ object ShizuI18n {
     }
 
     fun setSavedSetting(context: Context, lang: String) {
-        val clean = when (lang.lowercase(Locale.ROOT)) {
-            "ru", "en", "zh", "hi" -> lang.lowercase(Locale.ROOT)
-            else -> "auto"
-        }
+        val norm = lang.lowercase(Locale.ROOT)
+        val clean = if (norm in SUPPORTED) norm else "auto"
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LANG, clean)
@@ -29,9 +29,13 @@ object ShizuI18n {
 
     fun resolveLang(context: Context): String {
         val saved = getSavedSetting(context)
-        if (saved in setOf("ru", "en", "zh", "hi")) return saved
+        if (saved in SUPPORTED) return saved
         return when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
             "ru", "uk", "be", "kk" -> "ru"
+            "es" -> "es"
+            "pt" -> "pt"
+            "id", "in" -> "id"
+            "tr" -> "tr"
             "zh" -> "zh"
             "hi" -> "hi"
             else -> "en"
@@ -40,12 +44,17 @@ object ShizuI18n {
 
     fun t(context: Context, key: String): String {
         val lang = resolveLang(context)
-        return when (lang) {
-            "ru" -> RU[key] ?: EN[key] ?: key
-            "zh" -> ZH[key] ?: EN[key] ?: key
-            "hi" -> HI[key] ?: EN[key] ?: key
-            else -> EN[key] ?: key
+        val table = when (lang) {
+            "ru" -> RU
+            "es" -> ES
+            "pt" -> PT
+            "id" -> ID
+            "tr" -> TR
+            "zh" -> ZH
+            "hi" -> HI
+            else -> EN
         }
+        return table[key] ?: EN[key] ?: key
     }
 
     private val EN = mapOf(
@@ -72,7 +81,7 @@ object ShizuI18n {
         "active_pill" to "Active • Shizuku UID 2000",
         "stopped_pill" to "Stopped • Shizuku ready",
         "ready_launch_title" to "Ready to start",
-        "ready_launch_sub" to "Snapdragon Adreno Driver, 536+ games, Lite Mode, Thermal Guard, 0-ms Audio DSP & Hail auto-freeze. You can close the app after starting.",
+        "ready_launch_sub" to "Snapdragon Adreno Driver, 560+ games, Lite Mode, Thermal Guard, 0-ms Audio DSP & Hail auto-freeze. You can close the app after starting.",
         "toast_start_shizuku" to "Start the Shizuku app first",
         "toast_binding" to "Connecting to Shizuku service...",
         "toast_stopped" to "ShizuBoost stopped, settings restored",
@@ -82,15 +91,23 @@ object ShizuI18n {
         "close" to "Close",
         "toast_conf_saved" to "Config saved (hot-reloads automatically)",
         "logs_title" to "Rust Daemon Logs",
+        "logs_err" to "Failed to read logs",
         "tile_stopped" to "Stopped",
         "tile_manual" to "Manual",
         "tile_auto" to "Auto",
+        "audio_notif_title" to "ShizuBoost Audio (0 ms)",
         "audio_off" to "Off",
         "audio_footsteps" to "Shooters / Footsteps",
         "audio_bass" to "Bass / Immersive",
         "audio_clarity" to "Clear Sound",
         "audio_waiting" to "Waiting for game",
-        "audio_in_game" to "In game"
+        "audio_in_game" to "In game",
+        "audio_err_fgs" to "Failed to start foreground audio service",
+        "audio_err_dp" to "DynamicsProcessing rejected by HAL",
+        "audio_err_hal" to "HAL blocked session 0",
+        "overlay_notif_title" to "ShizuBoost Gaming Overlay",
+        "overlay_notif_active" to "Crosshair / Mini-HUD active",
+        "overlay_notif_waiting" to "Waiting for game"
     )
 
     private val RU = mapOf(
@@ -117,7 +134,7 @@ object ShizuI18n {
         "active_pill" to "Активен • Shizuku UID 2000",
         "stopped_pill" to "Остановлен • Shizuku готов",
         "ready_launch_title" to "Готов к запуску",
-        "ready_launch_sub" to "Snapdragon Adreno Driver, 536+ игр, Lite Mode, Thermal Guard, звук 0 мс и автозаморозка (Hail). После старта приложение можно закрыть.",
+        "ready_launch_sub" to "Snapdragon Adreno Driver, 560+ игр, Lite Mode, Thermal Guard, звук 0 мс и автозаморозка (Hail). После старта приложение можно закрыть.",
         "toast_start_shizuku" to "Сначала запустите приложение Shizuku",
         "toast_binding" to "Подключение к службе Shizuku...",
         "toast_stopped" to "ShizuBoost остановлен, настройки восстановлены",
@@ -127,15 +144,235 @@ object ShizuI18n {
         "close" to "Закрыть",
         "toast_conf_saved" to "Конфиг сохранён (подхватится на лету)",
         "logs_title" to "Логи Rust-демона",
+        "logs_err" to "Ошибка чтения логов",
         "tile_stopped" to "Остановлен",
         "tile_manual" to "Ручной",
-        "tile_auto" to "Auto",
+        "tile_auto" to "Авто",
+        "audio_notif_title" to "ShizuBoost Audio (0 мс)",
         "audio_off" to "Выкл",
         "audio_footsteps" to "Шутеры / Шаги",
         "audio_bass" to "Бас / Иммерсив",
         "audio_clarity" to "Чистый звук",
         "audio_waiting" to "Ожидание игры",
-        "audio_in_game" to "В игре"
+        "audio_in_game" to "В игре",
+        "audio_err_fgs" to "Не удалось запустить фоновый сервис аудио",
+        "audio_err_dp" to "DynamicsProcessing отклонён HAL",
+        "audio_err_hal" to "HAL заблокировал session 0",
+        "overlay_notif_title" to "ShizuBoost Оверлей",
+        "overlay_notif_active" to "Прицел / Мини-HUD активен",
+        "overlay_notif_waiting" to "Ожидание игры"
+    )
+
+    private val ES = mapOf(
+        "checking_shizuku" to "Comprobando Shizuku...",
+        "config" to "Config",
+        "logs" to "Registros",
+        "start" to "Iniciar",
+        "stop" to "Detener",
+        "stopping" to "Deteniendo…",
+        "starting" to "Iniciando…",
+        "starting_core" to "Iniciando núcleo Rust…",
+        "ready_title" to "Listo para optimizar",
+        "ready_sub" to "El núcleo Rust funciona vía Shizuku (UID 2000, sin Root) en Android 13–17. Puedes cerrar esta app tras iniciar — el optimizador seguirá activo en segundo plano.",
+        "start_cta" to "Iniciar ShizuBoost",
+        "shizuku_not_running" to "Shizuku no está activo",
+        "shizuku_req_title" to "Se requiere Shizuku",
+        "shizuku_req_sub" to "Inicia Shizuku mediante Depuración inalámbrica (sin Root) y vuelve a ShizuBoost.",
+        "check_again" to "Comprobar de nuevo",
+        "need_perm" to "Permiso requerido",
+        "allow" to "Permitir",
+        "perm_title" to "Acceso Shizuku",
+        "perm_sub" to "Permite que ShizuBoost use Shizuku (UID 2000) para GameManager, PowerHAL, tasa de refresco y congelación segura.",
+        "req_perm" to "Solicitar permiso",
+        "active_pill" to "Activo • Shizuku UID 2000",
+        "stopped_pill" to "Detenido • Shizuku listo",
+        "ready_launch_title" to "Listo para iniciar",
+        "ready_launch_sub" to "Driver Adreno, 560+ juegos, Modo Lite, Thermal Guard, Audio DSP 0 ms y auto-congelación Hail. Puedes cerrar la app tras iniciar.",
+        "toast_start_shizuku" to "Inicia primero la app Shizuku",
+        "toast_binding" to "Conectando con el servicio Shizuku...",
+        "toast_stopped" to "ShizuBoost detenido, ajustes restaurados",
+        "toast_connect_first" to "Conecta Shizuku primero",
+        "save" to "Guardar",
+        "cancel" to "Cancelar",
+        "close" to "Cerrar",
+        "toast_conf_saved" to "Configuración guardada (recarga automática)",
+        "logs_title" to "Registros del demonio Rust",
+        "logs_err" to "Error al leer los registros",
+        "tile_stopped" to "Detenido",
+        "tile_manual" to "Manual",
+        "tile_auto" to "Auto",
+        "audio_notif_title" to "ShizuBoost Audio (0 ms)",
+        "audio_off" to "Apagado",
+        "audio_footsteps" to "Shooters / Pasos",
+        "audio_bass" to "Graves / Inmersivo",
+        "audio_clarity" to "Sonido Claro",
+        "audio_waiting" to "Esperando juego",
+        "audio_in_game" to "En juego",
+        "audio_err_fgs" to "No se pudo iniciar el servicio de audio",
+        "audio_err_dp" to "DynamicsProcessing rechazado por HAL",
+        "audio_err_hal" to "HAL bloqueó la sesión 0",
+        "overlay_notif_title" to "Superposición ShizuBoost",
+        "overlay_notif_active" to "Mira / Mini-HUD activo",
+        "overlay_notif_waiting" to "Esperando juego"
+    )
+
+    private val PT = mapOf(
+        "checking_shizuku" to "Verificando Shizuku...",
+        "config" to "Config",
+        "logs" to "Logs",
+        "start" to "Iniciar",
+        "stop" to "Parar",
+        "stopping" to "Parando…",
+        "starting" to "Iniciando…",
+        "starting_core" to "Iniciando núcleo Rust…",
+        "ready_title" to "Pronto para otimizar",
+        "ready_sub" to "O núcleo Rust roda via Shizuku (UID 2000, sem Root) no Android 13–17. Você pode fechar este app após iniciar — o otimizador continua em segundo plano.",
+        "start_cta" to "Iniciar ShizuBoost",
+        "shizuku_not_running" to "Shizuku não está rodando",
+        "shizuku_req_title" to "Shizuku necessário",
+        "shizuku_req_sub" to "Inicie o Shizuku via Depuração sem fio (sem Root) e volte ao ShizuBoost.",
+        "check_again" to "Verificar novamente",
+        "need_perm" to "Permissão necessária",
+        "allow" to "Permitir",
+        "perm_title" to "Acesso Shizuku",
+        "perm_sub" to "Permita que o ShizuBoost use Shizuku (UID 2000) para GameManager, PowerHAL, taxa de atualização e congelamento seguro.",
+        "req_perm" to "Solicitar permissão",
+        "active_pill" to "Ativo • Shizuku UID 2000",
+        "stopped_pill" to "Parado • Shizuku pronto",
+        "ready_launch_title" to "Pronto para iniciar",
+        "ready_launch_sub" to "Driver Adreno, 560+ jogos, Modo Lite, Thermal Guard, Áudio DSP 0 ms e auto-congelamento Hail. Você pode fechar o app após iniciar.",
+        "toast_start_shizuku" to "Inicie o app Shizuku primeiro",
+        "toast_binding" to "Conectando ao serviço Shizuku...",
+        "toast_stopped" to "ShizuBoost parado, ajustes restaurados",
+        "toast_connect_first" to "Conecte o Shizuku primeiro",
+        "save" to "Salvar",
+        "cancel" to "Cancelar",
+        "close" to "Fechar",
+        "toast_conf_saved" to "Configuração salva (recarrega automaticamente)",
+        "logs_title" to "Logs do Daemon Rust",
+        "logs_err" to "Falha ao ler logs",
+        "tile_stopped" to "Parado",
+        "tile_manual" to "Manual",
+        "tile_auto" to "Auto",
+        "audio_notif_title" to "ShizuBoost Áudio (0 ms)",
+        "audio_off" to "Desligado",
+        "audio_footsteps" to "FPS / Passos",
+        "audio_bass" to "Graves / Imersivo",
+        "audio_clarity" to "Som Limpo",
+        "audio_waiting" to "Aguardando jogo",
+        "audio_in_game" to "No jogo",
+        "audio_err_fgs" to "Falha ao iniciar serviço de áudio",
+        "audio_err_dp" to "DynamicsProcessing recusado pelo HAL",
+        "audio_err_hal" to "HAL bloqueou a sessão 0",
+        "overlay_notif_title" to "Overlay ShizuBoost",
+        "overlay_notif_active" to "Mira / Mini-HUD ativo",
+        "overlay_notif_waiting" to "Aguardando jogo"
+    )
+
+    private val ID = mapOf(
+        "checking_shizuku" to "Memeriksa Shizuku...",
+        "config" to "Konfig",
+        "logs" to "Log",
+        "start" to "Mulai",
+        "stop" to "Berhenti",
+        "stopping" to "Menghentikan…",
+        "starting" to "Memulai…",
+        "starting_core" to "Menjalankan inti Rust…",
+        "ready_title" to "Siap mengoptimalkan",
+        "ready_sub" to "Inti Rust berjalan via Shizuku (UID 2000, Tanpa Root) di Android 13–17. Anda bisa menutup aplikasi setelah dimulai — pengoptimal tetap berjalan di latar belakang.",
+        "start_cta" to "Mulai ShizuBoost",
+        "shizuku_not_running" to "Shizuku belum aktif",
+        "shizuku_req_title" to "Shizuku Diperlukan",
+        "shizuku_req_sub" to "Aktifkan Shizuku lewat Wireless Debugging (Tanpa Root), lalu kembali ke ShizuBoost.",
+        "check_again" to "Periksa lagi",
+        "need_perm" to "Izin diperlukan",
+        "allow" to "Izinkan",
+        "perm_title" to "Akses Shizuku",
+        "perm_sub" to "Izinkan ShizuBoost memakai Shizuku (UID 2000) untuk GameManager, PowerHAL, refresh rate, dan pembekuan aman.",
+        "req_perm" to "Minta izin",
+        "active_pill" to "Aktif • Shizuku UID 2000",
+        "stopped_pill" to "Berhenti • Shizuku siap",
+        "ready_launch_title" to "Siap dijalankan",
+        "ready_launch_sub" to "Driver Adreno, 560+ game, Lite Mode, Thermal Guard, Audio DSP 0 ms & auto-freeze Hail. Anda dapat menutup aplikasi setelah mulai.",
+        "toast_start_shizuku" to "Jalankan aplikasi Shizuku dulu",
+        "toast_binding" to "Menghubungkan ke layanan Shizuku...",
+        "toast_stopped" to "ShizuBoost dihentikan, setelan dipulihkan",
+        "toast_connect_first" to "Hubungkan Shizuku terlebih dahulu",
+        "save" to "Simpan",
+        "cancel" to "Batal",
+        "close" to "Tutup",
+        "toast_conf_saved" to "Konfig disimpan (otomatis dimuat ulang)",
+        "logs_title" to "Log Daemon Rust",
+        "logs_err" to "Gagal membaca log",
+        "tile_stopped" to "Berhenti",
+        "tile_manual" to "Manual",
+        "tile_auto" to "Otomatis",
+        "audio_notif_title" to "ShizuBoost Audio (0 ms)",
+        "audio_off" to "Mati",
+        "audio_footsteps" to "FPS / Langkah",
+        "audio_bass" to "Bass / Imersif",
+        "audio_clarity" to "Suara Jernih",
+        "audio_waiting" to "Menunggu game",
+        "audio_in_game" to "Di dalam game",
+        "audio_err_fgs" to "Gagal memulai layanan audio latar depan",
+        "audio_err_dp" to "DynamicsProcessing ditolak HAL",
+        "audio_err_hal" to "HAL memblokir session 0",
+        "overlay_notif_title" to "Overlay Game ShizuBoost",
+        "overlay_notif_active" to "Crosshair / Mini-HUD aktif",
+        "overlay_notif_waiting" to "Menunggu game"
+    )
+
+    private val TR = mapOf(
+        "checking_shizuku" to "Shizuku kontrol ediliyor...",
+        "config" to "Ayar",
+        "logs" to "Kayıtlar",
+        "start" to "Başlat",
+        "stop" to "Durdur",
+        "stopping" to "Durduruluyor…",
+        "starting" to "Başlatılıyor…",
+        "starting_core" to "Rust çekirdeği başlatılıyor…",
+        "ready_title" to "Optimizasyona hazır",
+        "ready_sub" to "Rust çekirdeği Android 13–17'de Shizuku (UID 2000, Rootsuz) üzerinden çalışır. Başlattıktan sonra uygulamayı kapatabilirsiniz — arka planda çalışmaya devam eder.",
+        "start_cta" to "ShizuBoost'u Başlat",
+        "shizuku_not_running" to "Shizuku çalışmıyor",
+        "shizuku_req_title" to "Shizuku Gerekli",
+        "shizuku_req_sub" to "Kablosuz Hata Ayıklama ile Shizuku'yu (Rootsuz) başlatın, ardından ShizuBoost'a dönün.",
+        "check_again" to "Tekrar kontrol et",
+        "need_perm" to "İzin gerekli",
+        "allow" to "İzin ver",
+        "perm_title" to "Shizuku Erişimi",
+        "perm_sub" to "GameManager, PowerHAL, yenileme hızı ve güvenli dondurma için ShizuBoost'a Shizuku (UID 2000) izni verin.",
+        "req_perm" to "İzin iste",
+        "active_pill" to "Aktif • Shizuku UID 2000",
+        "stopped_pill" to "Durduruldu • Shizuku hazır",
+        "ready_launch_title" to "Başlatmaya hazır",
+        "ready_launch_sub" to "Adreno Sürücüsü, 560+ oyun, Lite Modu, Termal Koruma, 0 ms Ses DSP ve Hail otomatik dondurma.",
+        "toast_start_shizuku" to "Önce Shizuku uygulamasını başlatın",
+        "toast_binding" to "Shizuku servisine bağlanılıyor...",
+        "toast_stopped" to "ShizuBoost durduruldu, ayarlar geri yüklendi",
+        "toast_connect_first" to "Önce Shizuku'yu bağlayın",
+        "save" to "Kaydet",
+        "cancel" to "İptal",
+        "close" to "Kapat",
+        "toast_conf_saved" to "Ayar kaydedildi (otomatik yenilenir)",
+        "logs_title" to "Rust Daemon Kayıtları",
+        "logs_err" to "Kayıtlar okunamadı",
+        "tile_stopped" to "Durduruldu",
+        "tile_manual" to "Manuel",
+        "tile_auto" to "Oto",
+        "audio_notif_title" to "ShizuBoost Ses (0 ms)",
+        "audio_off" to "Kapalı",
+        "audio_footsteps" to "FPS / Ayak Sesi",
+        "audio_bass" to "Bas / Derin",
+        "audio_clarity" to "Net Ses",
+        "audio_waiting" to "Oyun bekleniyor",
+        "audio_in_game" to "Oyunda",
+        "audio_err_fgs" to "Ön plan ses servisi başlatılamadı",
+        "audio_err_dp" to "DynamicsProcessing HAL tarafından reddedildi",
+        "audio_err_hal" to "HAL session 0'ı engelledi",
+        "overlay_notif_title" to "ShizuBoost Oyun Arayüzü",
+        "overlay_notif_active" to "Nişangâh / Mini-HUD aktif",
+        "overlay_notif_waiting" to "Oyun bekleniyor"
     )
 
     private val ZH = mapOf(
@@ -162,7 +399,7 @@ object ShizuI18n {
         "active_pill" to "运行中 • Shizuku UID 2000",
         "stopped_pill" to "已停止 • Shizuku 就绪",
         "ready_launch_title" to "准备启动",
-        "ready_launch_sub" to "骁龙 Adreno 驱动、536+ 游戏、Lite 模式、温控保护、0ms 游戏音效与自动冻结。启动后可关闭应用。",
+        "ready_launch_sub" to "骁龙 Adreno 驱动、560+ 游戏、Lite 模式、温控保护、0ms 游戏音效与自动冻结。启动后可关闭应用。",
         "toast_start_shizuku" to "请先启动 Shizuku 应用",
         "toast_binding" to "正在连接 Shizuku 服务...",
         "toast_stopped" to "ShizuBoost 已停止，设置已恢复",
@@ -172,15 +409,23 @@ object ShizuI18n {
         "close" to "关闭",
         "toast_conf_saved" to "配置已保存（自动热重载）",
         "logs_title" to "Rust 守护进程日志",
+        "logs_err" to "读取日志失败",
         "tile_stopped" to "已停止",
         "tile_manual" to "手动",
         "tile_auto" to "自动",
+        "audio_notif_title" to "ShizuBoost 音效 (0 ms)",
         "audio_off" to "关闭",
         "audio_footsteps" to "射击 / 脚步声",
         "audio_bass" to "低音 / 沉浸",
         "audio_clarity" to "清晰人声",
         "audio_waiting" to "等待游戏",
-        "audio_in_game" to "游戏中"
+        "audio_in_game" to "游戏中",
+        "audio_err_fgs" to "无法启动前台音频服务",
+        "audio_err_dp" to "HAL 拒绝了 DynamicsProcessing",
+        "audio_err_hal" to "HAL 阻止了 session 0",
+        "overlay_notif_title" to "ShizuBoost 游戏悬浮窗",
+        "overlay_notif_active" to "准星 / 迷你 HUD 运行中",
+        "overlay_notif_waiting" to "等待游戏"
     )
 
     private val HI = mapOf(
@@ -207,7 +452,7 @@ object ShizuI18n {
         "active_pill" to "सक्रिय • Shizuku UID 2000",
         "stopped_pill" to "रुका हुआ • Shizuku तैयार",
         "ready_launch_title" to "शुरू करने के लिए तैयार",
-        "ready_launch_sub" to "Snapdragon Adreno ड्राइवर, 536+ गेम्स, Lite मोड, थर्मल गार्ड, 0ms गेमिंग ऑडियो और ऑटो-फ़्रीज़।",
+        "ready_launch_sub" to "Snapdragon Adreno ड्राइवर, 560+ गेम्स, Lite मोड, थर्मल गार्ड, 0ms गेमिंग ऑडियो और ऑटो-फ़्रीज़।",
         "toast_start_shizuku" to "पहले Shizuku ऐप चालू करें",
         "toast_binding" to "Shizuku सेवा से जुड़ रहा है...",
         "toast_stopped" to "ShizuBoost रुका, सेटिंग्स बहाल हुईं",
@@ -217,14 +462,22 @@ object ShizuI18n {
         "close" to "बंद करें",
         "toast_conf_saved" to "कॉन्फ़िग सहेजा गया (तुरंत लागू होगा)",
         "logs_title" to "Rust डीमन लॉग्स",
+        "logs_err" to "लॉग्स पढ़ने में त्रुटि",
         "tile_stopped" to "रुका हुआ",
         "tile_manual" to "मैनुअल",
         "tile_auto" to "ऑटो",
+        "audio_notif_title" to "ShizuBoost ऑडियो (0 ms)",
         "audio_off" to "बंद",
         "audio_footsteps" to "शूटर / फ़ुटस्टेप्स",
         "audio_bass" to "बास / इमर्सिव",
         "audio_clarity" to "क्लियर साउंड",
         "audio_waiting" to "गेम की प्रतीक्षा",
-        "audio_in_game" to "गेम में"
+        "audio_in_game" to "गेम में",
+        "audio_err_fgs" to "फ़ोरग्राउंड ऑडियो सेवा शुरू नहीं हो सकी",
+        "audio_err_dp" to "HAL ने DynamicsProcessing अस्वीकार किया",
+        "audio_err_hal" to "HAL ने session 0 ब्लॉक किया",
+        "overlay_notif_title" to "ShizuBoost ओवरले",
+        "overlay_notif_active" to "क्रॉसहेयर / मिनी-HUD सक्रिय",
+        "overlay_notif_waiting" to "गेम की प्रतीक्षा"
     )
 }

@@ -8,8 +8,8 @@ const STATE_TMP: &str = "/data/local/tmp/shizuboost/frozen_state.txt.tmp";
 const MAX_AUTO_FREEZE_PER_SESSION: usize = 25;
 
 /// Hail-inspired non-destructive app freezer for Shizuku (UID 2000, Android 13-17).
-/// Uses `RUN_ANY_IN_BACKGROUND ignore` + one-shot `am force-stop` + `pm suspend`
-/// instead of `pm disable-user`, so launcher icons, widgets, and app data stay intact.
+/// Verifies `pm suspend` succeeds BEFORE issuing `RUN_ANY_IN_BACKGROUND ignore` + `am force-stop`,
+/// and rolls back AppOps to `default` (preserving user-configured battery restrictions).
 #[derive(Debug, Default)]
 pub struct AppFreezer {
     frozen_pkgs: HashSet<String>,
@@ -22,8 +22,6 @@ impl AppFreezer {
         }
     }
 
-    /// Loads existing `frozen_state.txt` into memory so CLI `freeze`/`unfreeze`/`launch`
-    /// commands preserve other previously frozen packages.
     pub fn load_state() -> Self {
         Self {
             frozen_pkgs: read_state_file(),
@@ -60,13 +58,28 @@ impl AppFreezer {
                 | "com.transsion.XOSLauncher"
                 | "com.transsion.hilauncher"
                 | "com.huawei.android.launcher"
+                | "cn.nubia.gamelauncher"
+                | "cn.nubia.gameassist"
+                | "com.vivo.gamecube"
+                | "com.vivo.game"
+                | "com.vivo.gamewatch"
+                | "com.miui.securitycenter"
+                | "com.xiaomi.joyose"
+                | "com.oplus.games"
+                | "com.coloros.gamespace"
+                | "com.heytap.games"
+                | "com.samsung.android.game.gametools"
+                | "com.samsung.android.game.gamehome"
+                | "com.samsung.android.game.gos"
+                | "com.asus.gamewidget"
+                | "com.asus.rogservice"
+                | "com.blackshark.sharkspace"
+                | "com.zui.game.service"
         ) || pkg.starts_with("com.android.providers.")
             || pkg.starts_with("com.android.inputmethod.")
             || pkg.starts_with("com.google.android.inputmethod.")
     }
 
-    /// Discovers currently running third-party user apps (UID 2000 safe) by intersecting
-    /// `pm list packages -3 --user 0` with live process names from `ps -A -o NAME`.
     pub fn discover_running_third_party_pkgs(dry_run: bool) -> Vec<String> {
         if dry_run {
             return Vec::new();
@@ -103,7 +116,6 @@ impl AppFreezer {
         list
     }
 
-    /// Checks whether `pkg` is installed for user 0 before issuing AppOps/force-stop/suspend.
     fn is_installed(pkg: &str, dry_run: bool) -> bool {
         if dry_run {
             return true;
@@ -116,9 +128,8 @@ impl AppFreezer {
 
     /// Non-destructively freezes `pkg` (Hail Suspend method under UID 2000):
     /// 0) Verify package is installed & not protected
-    /// 1) Deny RUN_ANY_IN_BACKGROUND so services don't respawn
-    /// 2) One-shot `am force-stop --user 0`
-    /// 3) `pm suspend --user 0` with stdout error verification
+    /// 1) `pm suspend --user 0` FIRST (so rejected ROMs don't needlessly kill the app)
+    /// 2) Deny RUN_ANY_IN_BACKGROUND + one-shot `am force-stop --user 0`
     pub fn freeze_pkg(&mut self, pkg: &str, dry_run: bool) -> bool {
         if Self::is_protected(pkg) {
             println!("[freeze] Skipping protected system package: {}", pkg);
@@ -132,21 +143,6 @@ impl AppFreezer {
             return false;
         }
 
-        let _ = run_cmd(
-            "cmd",
-            &[
-                "appops",
-                "set",
-                "--user",
-                "0",
-                pkg,
-                "RUN_ANY_IN_BACKGROUND",
-                "ignore",
-            ],
-            dry_run,
-        );
-        let _ = run_cmd("am", &["force-stop", "--user", "0", pkg], dry_run);
-
         match run_cmd("pm", &["suspend", "--user", "0", pkg], dry_run) {
             Ok(out) => {
                 let lc = out.to_lowercase();
@@ -156,25 +152,35 @@ impl AppFreezer {
                         || lc.contains("error")
                         || lc.contains("exception"))
                 {
-                    rollback_appops(pkg, dry_run);
                     println!("[warn] pm suspend rejected {}: {}", pkg, out);
                     return false;
                 }
+                let _ = run_cmd(
+                    "cmd",
+                    &[
+                        "appops",
+                        "set",
+                        "--user",
+                        "0",
+                        pkg,
+                        "RUN_ANY_IN_BACKGROUND",
+                        "ignore",
+                    ],
+                    dry_run,
+                );
+                let _ = run_cmd("am", &["force-stop", "--user", "0", pkg], dry_run);
                 self.frozen_pkgs.insert(pkg.to_string());
                 merge_add_state_file(pkg, dry_run);
                 println!("[freeze] Suspended {} (non-destructive)", pkg);
                 true
             }
             Err(e) => {
-                rollback_appops(pkg, dry_run);
                 println!("[warn] Could not suspend {}: {}", pkg, e);
                 false
             }
         }
     }
 
-    /// Cleanly unfreezes `pkg` so it launches normally without any breakage.
-    /// Removes ONLY `pkg` from `frozen_state.txt` so concurrent CLI-frozen apps remain tracked.
     pub fn unfreeze_pkg(&mut self, pkg: &str, dry_run: bool) {
         let _ = run_cmd("pm", &["unsuspend", "--user", "0", pkg], dry_run);
         rollback_appops(pkg, dry_run);
@@ -183,7 +189,6 @@ impl AppFreezer {
         println!("[freeze] Unsuspended {}", pkg);
     }
 
-    /// Freezes a list of background packages while gaming (skipping the active game itself).
     pub fn freeze_list(&mut self, pkgs: &[String], active_game: Option<&str>, dry_run: bool) {
         for pkg in pkgs {
             if Some(pkg.as_str()) == active_game {
@@ -193,10 +198,6 @@ impl AppFreezer {
         }
     }
 
-    /// Automatic background freezer triggered on game launch:
-    /// freezes currently running third-party apps + any manual `extra_freeze` entries,
-    /// while strictly skipping the active game, protected packages, `exclude` whitelist,
-    /// and other registered games.
     pub fn auto_freeze_background(
         &mut self,
         active_game: Option<&str>,
@@ -242,7 +243,6 @@ impl AppFreezer {
             {
                 continue;
             }
-            // Skip redundant `pm path` check if already discovered via `pm list packages -3`
             if !running_set.contains(pkg.as_str()) && !Self::is_installed(&pkg, dry_run) {
                 continue;
             }
@@ -253,24 +253,8 @@ impl AppFreezer {
             return;
         }
 
-        for pkg in &batch {
-            let _ = run_cmd(
-                "cmd",
-                &[
-                    "appops",
-                    "set",
-                    "--user",
-                    "0",
-                    pkg,
-                    "RUN_ANY_IN_BACKGROUND",
-                    "ignore",
-                ],
-                dry_run,
-            );
-            let _ = run_cmd("am", &["force-stop", "--user", "0", pkg], dry_run);
-        }
-
-        // Single batched `pm suspend --user 0 pkg1 pkg2 ...` (5-8x faster than per-package forks)
+        // Single batched `pm suspend --user 0 pkg1 pkg2 ...` BEFORE force-stop so rejected ROMs
+        // never kill background apps unnecessarily.
         let mut suspend_args: Vec<&str> = Vec::with_capacity(batch.len() + 3);
         suspend_args.extend_from_slice(&["suspend", "--user", "0"]);
         for pkg in &batch {
@@ -289,15 +273,10 @@ impl AppFreezer {
             Err(_) => false,
         };
 
-        let mut frozen_now = 0usize;
+        let mut succeeded: Vec<String> = Vec::new();
         if batch_ok {
-            for pkg in batch {
-                self.frozen_pkgs.insert(pkg);
-                frozen_now += 1;
-            }
-            merge_add_many_state_file(&self.frozen_pkgs, dry_run);
+            succeeded = batch;
         } else {
-            // Fallback to per-package suspend so one bad package never blocks the rest
             for pkg in batch {
                 match run_cmd("pm", &["suspend", "--user", "0", &pkg], dry_run) {
                     Ok(out) => {
@@ -308,21 +287,34 @@ impl AppFreezer {
                                 || lc.contains("error")
                                 || lc.contains("exception"))
                         {
-                            self.frozen_pkgs.insert(pkg);
-                            frozen_now += 1;
-                        } else {
-                            rollback_appops(&pkg, dry_run);
+                            succeeded.push(pkg);
                         }
                     }
-                    Err(_) => rollback_appops(&pkg, dry_run),
+                    Err(_) => {}
                 }
-            }
-            if frozen_now > 0 {
-                merge_add_many_state_file(&self.frozen_pkgs, dry_run);
             }
         }
 
+        let frozen_now = succeeded.len();
+        for pkg in &succeeded {
+            let _ = run_cmd(
+                "cmd",
+                &[
+                    "appops",
+                    "set",
+                    "--user",
+                    "0",
+                    pkg,
+                    "RUN_ANY_IN_BACKGROUND",
+                    "ignore",
+                ],
+                dry_run,
+            );
+            let _ = run_cmd("am", &["force-stop", "--user", "0", pkg], dry_run);
+            self.frozen_pkgs.insert(pkg.clone());
+        }
         if frozen_now > 0 {
+            merge_add_many_state_file(&self.frozen_pkgs, dry_run);
             println!(
                 "[freeze:auto] Auto-suspended {} running background app(s) (batched)",
                 frozen_now
@@ -330,7 +322,6 @@ impl AppFreezer {
         }
     }
 
-    /// Unfreezes all packages currently frozen by this daemon instance in a single batch.
     pub fn unfreeze_all(&mut self, dry_run: bool) {
         if self.frozen_pkgs.is_empty() {
             return;
@@ -353,7 +344,6 @@ impl AppFreezer {
         println!("[freeze] Unsuspended {} app(s) (batched)", list.len());
     }
 
-    /// Recovers and unsuspends any packages in memory OR leftover in `frozen_state.txt`.
     pub fn recover_leftover_frozen(&mut self, dry_run: bool) {
         let mut to_unfreeze: HashSet<String> = self.frozen_pkgs.clone();
         to_unfreeze.extend(read_state_file());
@@ -366,8 +356,6 @@ impl AppFreezer {
         }
     }
 
-    /// Hail-style safe launch: unsuspends `pkg` first, then resolves its main launcher
-    /// activity via `cmd package resolve-activity` + `am start --user 0` (fallback: `monkey`).
     pub fn safe_launch(&mut self, pkg: &str, dry_run: bool) {
         self.unfreeze_pkg(pkg, dry_run);
 
@@ -398,8 +386,8 @@ impl AppFreezer {
     }
 }
 
-/// Dynamically resolves the user's active IME keyboard and active Home launcher
-/// so third-party keyboards (SwiftKey, Yandex, etc.) and launchers (Nova, Lawnchair) are never frozen.
+/// Dynamically resolves the user's active IME keyboard, Home launcher, and enabled
+/// Accessibility Services so they are never frozen during auto-freeze.
 fn detect_dynamic_protected_pkgs(dry_run: bool) -> HashSet<String> {
     let mut safe = HashSet::new();
     if dry_run {
@@ -409,6 +397,19 @@ fn detect_dynamic_protected_pkgs(dry_run: bool) -> HashSet<String> {
         if let Some((pkg, _)) = ime.trim().split_once('/') {
             if !pkg.is_empty() && pkg.contains('.') {
                 safe.insert(pkg.to_string());
+            }
+        }
+    }
+    if let Ok(a11y) = run_cmd(
+        "settings",
+        &["get", "secure", "enabled_accessibility_services"],
+        false,
+    ) {
+        for entry in a11y.trim().split(':') {
+            if let Some((pkg, _)) = entry.trim().split_once('/') {
+                if !pkg.is_empty() && pkg.contains('.') {
+                    safe.insert(pkg.to_string());
+                }
             }
         }
     }
@@ -436,7 +437,7 @@ fn detect_dynamic_protected_pkgs(dry_run: bool) -> HashSet<String> {
     safe
 }
 
-/// Skips VPNs, keyboards, launchers, and accessibility services during automatic background freezing.
+/// Skips VPNs, keyboards, launchers, accessibility, wearables, alarms, and audio DSP apps.
 fn is_sensitive_bg_pkg(pkg: &str) -> bool {
     let lc = pkg.to_lowercase();
     [
@@ -458,11 +459,16 @@ fn is_sensitive_bg_pkg(pkg: &str) -> bool {
         "accessibility",
         "rootlessjamesdsp",
         "viper4android",
+        "wearable",
+        "alarm",
+        "deskclock",
     ]
     .iter()
     .any(|kw| lc.contains(kw))
 }
 
+/// Restores `RUN_ANY_IN_BACKGROUND` to `default` (not `allow`) so user-configured battery
+/// restrictions in Android Settings are never overridden.
 fn rollback_appops(pkg: &str, dry_run: bool) {
     let _ = run_cmd(
         "cmd",
@@ -473,7 +479,7 @@ fn rollback_appops(pkg: &str, dry_run: bool) {
             "0",
             pkg,
             "RUN_ANY_IN_BACKGROUND",
-            "allow",
+            "default",
         ],
         dry_run,
     );

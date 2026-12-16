@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build ShizuBoost v1.4.0 for Android 13-17 (arm64-v8a, 16KB ELF page-size aligned)
+# Build ShizuBoost v1.4.1 for Android 13-17 (arm64-v8a, 16KB ELF page-size aligned)
 #
 # Option A: Build directly on Android in Termux:
 #   pkg install rust

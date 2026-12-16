@@ -9,7 +9,6 @@ pub struct AppRule {
     pub fps: Option<u32>,
     pub downscale: Option<f32>,
     pub touch_game: bool,
-    pub render_boost: bool,
     pub lite_mode: Option<bool>,
     pub audio_preset: Option<String>,
     pub gl_driver: Option<String>,
@@ -22,7 +21,6 @@ impl AppRule {
             fps: None,
             downscale: None,
             touch_game: true,
-            render_boost: false,
             lite_mode: None,
             audio_preset: None,
             gl_driver: None,
@@ -35,7 +33,6 @@ impl AppRule {
             fps: None,
             downscale: None,
             touch_game: false,
-            render_boost: false,
             lite_mode: None,
             audio_preset: None,
             gl_driver: None,
@@ -50,6 +47,8 @@ pub struct Config {
     pub app_debounce_ms: u64,
     pub lite_mode: bool,
     pub dnd_on_game: bool,
+    pub gms_gaming_idle: bool,
+    pub oem_coop_mode: bool,
     pub snapdragon_game_driver: bool,
     pub auto_freeze_bg: bool,
     pub fixed_perf_mode: bool,
@@ -115,6 +114,8 @@ impl Default for Config {
             app_debounce_ms: 2000,
             lite_mode: false,
             dnd_on_game: false,
+            gms_gaming_idle: false,
+            oem_coop_mode: false,
             snapdragon_game_driver: true,
             auto_freeze_bg: true,
             fixed_perf_mode: true,
@@ -149,7 +150,6 @@ impl Config {
                 cfg.merge_gamelist(&gamelist_path);
             }
         }
-        // Only fall back to built-in rules if BOTH config file and gamelist.txt had zero rules.
         if cfg.app_rules.is_empty() {
             cfg.app_rules = Config::default().app_rules;
         }
@@ -208,6 +208,8 @@ impl Config {
                     }
                     "lite_mode" => cfg.lite_mode = parse_bool(val, false),
                     "dnd_on_game" => cfg.dnd_on_game = parse_bool(val, false),
+                    "gms_gaming_idle" => cfg.gms_gaming_idle = parse_bool(val, false),
+                    "oem_coop_mode" => cfg.oem_coop_mode = parse_bool(val, false),
                     "snapdragon_game_driver" => {
                         cfg.snapdragon_game_driver = parse_bool(val, true)
                     }
@@ -238,7 +240,9 @@ impl Config {
                     "native_notifications" => cfg.native_notifications = parse_bool(val, true),
                     "webui_port" => {
                         if let Ok(p) = val.parse::<u16>() {
-                            cfg.webui_port = p;
+                            if p >= 1024 {
+                                cfg.webui_port = p;
+                            }
                         }
                     }
                     _ => {
@@ -302,7 +306,6 @@ fn parse_app_rule(val: &str) -> AppRule {
         fps: None,
         downscale: None,
         touch_game: profile == ProfileMode::Gaming,
-        render_boost: false,
         lite_mode: None,
         audio_preset: None,
         gl_driver: None,
@@ -319,7 +322,7 @@ fn parse_app_rule(val: &str) -> AppRule {
                     rule.touch_game =
                         matches!(v.trim().to_lowercase().as_str(), "game" | "1" | "on" | "true")
                 }
-                "render_boost" => rule.render_boost = parse_bool(v.trim(), false),
+                "render_boost" => {} // deprecated no-op kept for config compatibility
                 "lite" | "lite_mode" => rule.lite_mode = Some(parse_bool(v.trim(), false)),
                 "audio" => {
                     let a = v.trim().to_lowercase();
@@ -350,5 +353,43 @@ fn parse_bool(val: &str, default: bool) -> bool {
         "true" | "1" | "yes" | "on" => true,
         "false" | "0" | "no" | "off" => false,
         _ => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_general_keys_and_rules() {
+        let conf = r#"
+# comment
+DEFAULT_PROFILE=balanced
+webui_port=8080
+lite_mode=true
+BATTERY_TEMP_CUTOFF=43.5
+com.tencent.ig=performance;fps=120;downscale=0.85;audio=footsteps;driver=angle;lite=1
+com.google.android.youtube=powersave
+
+[freeze_exclude]
+org.telegram.messenger
+com.discord
+"#;
+        let cfg = Config::parse(conf);
+        assert_eq!(cfg.webui_port, 8080);
+        assert!(cfg.lite_mode);
+        assert!((cfg.battery_temp_cutoff_c - 43.5).abs() < 0.01);
+        let pubg = cfg.app_rules.get("com.tencent.ig").unwrap();
+        assert_eq!(pubg.profile, ProfileMode::Gaming);
+        assert_eq!(pubg.fps, Some(120));
+        assert_eq!(pubg.downscale, Some(0.85));
+        assert_eq!(pubg.audio_preset.as_deref(), Some("footsteps"));
+        assert_eq!(pubg.gl_driver.as_deref(), Some("angle"));
+        assert_eq!(pubg.lite_mode, Some(true));
+        assert_eq!(
+            cfg.app_rules.get("com.google.android.youtube").unwrap().profile,
+            ProfileMode::Powersaver
+        );
+        assert_eq!(cfg.freeze_exclude, vec!["org.telegram.messenger", "com.discord"]);
     }
 }

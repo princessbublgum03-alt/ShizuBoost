@@ -68,6 +68,10 @@ jobs:
         with:
           workspaces: rust-core
 
+      - name: Run Rust unit tests
+        working-directory: rust-core
+        run: cargo test
+
       - name: Build Rust core for Android ARM64
         working-directory: rust-core
         shell: bash
@@ -92,21 +96,40 @@ jobs:
           install -m 644 rust-core/gamelist.txt app/src/main/assets/gamelist.txt
           ls -lh app/src/main/jniLibs/arm64-v8a/libshizuboost.so
 
+      - name: Prepare optional release keystore
+        if: ${{ secrets.SIGNING_KEY_BASE64 != '' }}
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          echo "$SIGNING_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
 
       - name: Build optimized release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle --no-daemon assembleRelease
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk ShizuBoost-v1.4.0-arm64-v8a.apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)"
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+          cp app/build/outputs/apk/release/app-release.apk "ShizuBoost-v${VER}-arm64-v8a.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ShizuBoost-v1.4.0-arm64-v8a
-          path: ShizuBoost-v1.4.0-arm64-v8a.apk
+          name: ShizuBoost-v${{ env.APP_VERSION }}-arm64-v8a
+          path: ShizuBoost-v${{ env.APP_VERSION }}-arm64-v8a.apk
           if-no-files-found: error
           compression-level: 0

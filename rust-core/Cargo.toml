@@ -1,6 +1,6 @@
 [package]
 name = "shizuboost"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "Genuine low-overhead Android 13-17 game performance optimizer & Hail-style safe app freezer for Shizuku (UID 2000, No-Root)"
 

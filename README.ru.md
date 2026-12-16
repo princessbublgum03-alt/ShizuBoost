@@ -29,7 +29,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.4.0-7C6EE6?style=flat-square" alt="Версия 1.4.0">
+  <img src="https://img.shields.io/badge/version-1.4.1-7C6EE6?style=flat-square" alt="Версия 1.4.1">
   <img src="https://img.shields.io/badge/platform-Android%2013%E2%80%9317-299D83?style=flat-square" alt="Android 13–17">
   <img src="https://img.shields.io/badge/architecture-ARM64-D18A42?style=flat-square" alt="ARM64">
   <img src="https://img.shields.io/badge/root-не%20нужен-299D83?style=flat-square" alt="Root не нужен">
@@ -121,9 +121,33 @@
 
 Rust-демон рассчитан на работу после закрытия главного экрана приложения, но его жизненный цикл зависит от ограничений Android и Shizuku.
 
+## Карта изменений (1.4.0 → 1.4.1)
+
+### Безопасность и авторизация
+- **Сессионный токен локального API (`--require-token`).** Rust-демон генерирует случайный токен на сессию (хранится с правами `0600`) и проверяет заголовок `X-ShizuBoost-Token` для всех `POST`-запросов и бродкастов `AUDIO_GAME_STATE`, защищая демон и сервисы от подмены другими приложениями на устройстве.
+- **Автосинхронизация порта и токена.** Добавлен `ShizuRuntime` для синхронизации порта и токена между `MainActivity`, `ShizuBoostTileService`, `ShizuBoostAudioService` и `ShizuBoostOverlayService` с автоматической очисткой устаревшего токена при запуске демона без `--require-token` (например, через `run_shizuku.sh`).
+
+### Стабильность и исправления ошибок
+- **Защита от краша FGS на Android 12–16.** В `ShizuBoostOverlayService` и `ShizuBoostAudioService` исправлен ранний выход из `onStartCommand()` до вызова `startForeground()`, исключающий `ForegroundServiceDidNotStartInTimeException`.
+- **Разрешение уведомлений на Android 13+.** Добавлено объявление `POST_NOTIFICATIONS` и runtime-запрос разрешения, чтобы уведомления сервисов с кнопкой остановки корректно отображались на Android 13–17.
+- **Безопасный запуск и остановка демона.** Остановка процесса (`ShizuBoostUserService`, `main.rs`, `run_shizuku.sh`) проверяет `/proc/<pid>/cmdline` перед отправкой сигнала, удаляет `shizuboost.pid` и `session.token` при завершении, а старт дожидается реального открытия TCP-порта WebUI.
+- **Безопасный импорт и атомарная запись конфига.** `POST /api/config/import` проверяет валидность структуры конфига перед перезаписью `app_profiles.conf`; записи защищены мьютексом `CONFIG_IO_LOCK`, а новые ключи вставляются аккуратно под секцию `[general]`.
+- **WebView-функции и синхронизация состояния.** Добавлены `WebChromeClient.onShowFileChooser` (импорт файлов бэкапа), нативный `ClipboardBridge`, поддержка произвольного `webui_port` во всех компонентах и первичная синхронизация статуса игры через `/api/stats` для Audio и Overlay.
+- **Сборка и CI.** Добавлена поддержка постоянного release keystore через переменные окружения в `app/build.gradle.kts`, исправлен запуск `cargo test` в GitHub Actions и проверены правила `proguard-rules.pro` для всех `@JavascriptInterface`-мостов.
+
+### Новые no-root возможности
+- **Расширенная база игр (`gamelist.txt`).** База увеличена с 535 до **564 игр** (+29 тайтлов: Zenless Zone Zero, Wuthering Waves, Delta Force, Arena Breakout, Warframe, Tower of Fantasy и др.), а также добавлено **81 читаемое название игр** в WebUI.
+- **Опциональный GMS Gaming Idle (`gms_gaming_idle`).** Безопасный no-root тумблер (по умолчанию выключен), мягко переводящий `com.google.android.gms` в idle и посылающий `RUNNING_LOW` только на время игровой сессии.
+- **Режим пары со встроенным бустером (`oem_coop_mode` / OEM Co-op).** Совместная работа с RedMagic Game Space, iQOO/vivo Ultra Game Mode, Xiaomi Game Turbo, OnePlus/OPPO Games, Samsung Game Booster, ASUS Armoury Crate, Black Shark и Lenovo Legion: отдаёт герцовку, PowerHAL и GameManager штатному бустеру, защищает его пакеты и шторку от заморозки/сброса режима, но оставляет активными заморозку фона (`pm suspend`), защиту сети, очистку RAM, отмену ART, игровой звук и мини-HUD.
+- **Поддержка красного переключателя REDMAGIC.** Автоматически определяет аппаратный переключатель (`gcs_need_kill_game_launcher`) на REDMAGIC (с нулевой нагрузкой на других смартфонах) и синхронно переключает игровой режим ShizuBoost.
+- **Кнопка исключения из оптимизации батареи.** Встроенная проверка (`ShizuBattery`) в настройках WebUI, чтобы прошивка не закрывала звук и оверлей в фоне.
+
+### Локализация
+- **8 полноценных языков со 100% паритетом ключей.** Нативный интерфейс Android (`ShizuI18n.kt`, 50 ключей) и WebUI (`webui.rs`, 165 ключей) переведены на **русский, английский, испанский, португальский, индонезийский, турецкий, китайский (упр.) и хинди**, убраны все оставшиеся захардкоженные русские строки.
+
 ## Состояние проекта
 
-**Текущая версия проекта: 1.4.0**
+**Текущая версия проекта: 1.4.1**
 
 ShizuBoost предназначен для ARM64-устройств Android. Проверяйте функции, зависящие от прошивки, на конкретной модели смартфона. Системные интерфейсы заметно отличаются у разных производителей, поэтому часть возможностей может быть недоступна даже на поддерживаемой версии Android.
 

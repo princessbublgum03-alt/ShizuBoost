@@ -1,51 +1,72 @@
 package com.shizuboost.app
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ComponentName
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.net.Uri
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
-import android.content.pm.ApplicationInfo
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
 import android.webkit.WebViewClient
-import androidx.activity.result.contract.ActivityResultContracts
-import org.json.JSONObject
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 
 /**
- * Seamless Apple HIG + Google Material 3 Android shell for ShizuBoost v1.4.0.
+ * Seamless Apple HIG + Google Material 3 Android shell for ShizuBoost.
  * Loads the Rust dashboard with `?embedded=1` (zero double header), adds Ripple + Haptic feedback,
- * live loading states, and raw Config/Logs dialogs.
+ * live loading states, per-session token authentication, and raw Config/Logs dialogs.
  */
 class MainActivity : AppCompatActivity() {
+
+    private data class NativePalette(
+        val isDark: Boolean,
+        val bg: Int,
+        val card: Int,
+        val surface: Int,
+        val text: Int,
+        val sub: Int,
+        val accent: Int,
+        val border: Int,
+        val danger: Int
+    )
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -59,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logsButton: TextView
     private lateinit var actionButton: TextView
     private lateinit var onboardingContainer: LinearLayout
+    private lateinit var onboardingCard: LinearLayout
     private lateinit var onboardingTitle: TextView
     private lateinit var onboardingSubtitle: TextView
     private lateinit var primaryCta: TextView
@@ -69,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private var webViewLoaded = false
     private var webViewRetries = 0
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -79,36 +102,91 @@ class MainActivity : AppCompatActivity() {
         cb.onReceiveValue(if (uri != null) arrayOf(uri) else null)
     }
 
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private fun resolvePalette(themeOverride: String? = null): NativePalette {
+        val saved = themeOverride
+            ?: getSharedPreferences("shizuboost_ui", MODE_PRIVATE).getString("theme", "auto")
+            ?: "auto"
+        val sysDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val effective = if (saved == "auto") (if (sysDark) "dark" else "light") else saved
+        val isDark = effective == "dark" || effective == "bubblegum"
+        return when (effective) {
+            "bubblegum" -> NativePalette(
+                isDark = true,
+                bg = Color.parseColor("#0D0911"),
+                card = Color.parseColor("#16101C"),
+                surface = Color.parseColor("#21182A"),
+                text = Color.parseColor("#FAF5F9"),
+                sub = Color.parseColor("#A58EB0"),
+                accent = Color.parseColor("#F472B6"),
+                border = Color.parseColor("#2E223A"),
+                danger = Color.parseColor("#FB7185")
+            )
+            "dark" -> NativePalette(
+                isDark = true,
+                bg = Color.parseColor("#080A0E"),
+                card = Color.parseColor("#10141B"),
+                surface = Color.parseColor("#171D27"),
+                text = Color.parseColor("#F1F5F9"),
+                sub = Color.parseColor("#7E8B9E"),
+                accent = Color.parseColor("#0EA5E9"),
+                border = Color.parseColor("#222B3A"),
+                danger = Color.parseColor("#EF4444")
+            )
+            else -> NativePalette(
+                isDark = false,
+                bg = Color.parseColor("#F3F5F8"),
+                card = Color.parseColor("#FFFFFF"),
+                surface = Color.parseColor("#E6ECF4"),
+                text = Color.parseColor("#0F172A"),
+                sub = Color.parseColor("#526075"),
+                accent = Color.parseColor("#0284C7"),
+                border = Color.parseColor("#DCE3EC"),
+                danger = Color.parseColor("#DC2626")
+            )
+        }
+    }
+
+    private fun requestPostNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                try {
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        val bgColor = if (isDark) Color.parseColor("#080A0E") else Color.parseColor("#F3F5F8")
-        val cardColor = if (isDark) Color.parseColor("#10141B") else Color.parseColor("#FFFFFF")
-        val surfaceColor = if (isDark) Color.parseColor("#171D27") else Color.parseColor("#E6ECF4")
-        val textColor = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val subColor = if (isDark) Color.parseColor("#7E8B9E") else Color.parseColor("#526075")
-        val accentColor = if (isDark) Color.parseColor("#0EA5E9") else Color.parseColor("#0284C7")
-        val borderColor = if (isDark) Color.parseColor("#222B3A") else Color.parseColor("#DCE3EC")
+        val pal = resolvePalette()
 
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = !isDark
-            isAppearanceLightNavigationBars = !isDark
+            isAppearanceLightStatusBars = !pal.isDark
+            isAppearanceLightNavigationBars = !pal.isDark
         }
 
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bgColor)
+            setBackgroundColor(pal.bg)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
-        // Single Seamless Native Top Bar (WebView hides its own header via ?embedded=1)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -124,7 +202,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 16.5f
             letterSpacing = 0.08f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(textColor)
+            setTextColor(pal.text)
         }
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -138,7 +216,7 @@ class MainActivity : AppCompatActivity() {
         statusPill = TextView(this).apply {
             text = ShizuI18n.t(this@MainActivity, "checking_shizuku")
             textSize = 12f
-            setTextColor(subColor)
+            setTextColor(pal.sub)
         }
         statusRow.addView(statusDot)
         statusRow.addView(statusPill)
@@ -149,9 +227,9 @@ class MainActivity : AppCompatActivity() {
             text = ShizuI18n.t(this@MainActivity, "config")
             textSize = 12f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(textColor)
+            setTextColor(pal.text)
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = ripplePill(surfaceColor, isDark)
+            background = ripplePill(pal.surface, pal.isDark)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -166,9 +244,9 @@ class MainActivity : AppCompatActivity() {
             text = ShizuI18n.t(this@MainActivity, "logs")
             textSize = 12f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(textColor)
+            setTextColor(pal.text)
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = ripplePill(surfaceColor, isDark)
+            background = ripplePill(pal.surface, pal.isDark)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -185,7 +263,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Color.WHITE)
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = ripplePill(accentColor, isDark)
+            background = ripplePill(pal.accent, pal.isDark)
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 handlePrimaryAction()
@@ -212,13 +290,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(22), dp(22), dp(22), dp(48))
         }
 
-        val card = LinearLayout(this).apply {
+        onboardingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(26), dp(24), dp(24))
             background = GradientDrawable().apply {
-                setColor(cardColor)
+                setColor(pal.card)
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), borderColor)
+                setStroke(dp(1), pal.border)
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -230,13 +308,13 @@ class MainActivity : AppCompatActivity() {
             text = ShizuI18n.t(this@MainActivity, "ready_title")
             textSize = 22f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(textColor)
+            setTextColor(pal.text)
         }
         onboardingSubtitle = TextView(this).apply {
             text = ShizuI18n.t(this@MainActivity, "ready_sub")
             textSize = 14f
             setLineSpacing(dp(3).toFloat(), 1f)
-            setTextColor(subColor)
+            setTextColor(pal.sub)
             setPadding(0, dp(10), 0, dp(22))
         }
         primaryCta = TextView(this).apply {
@@ -246,21 +324,21 @@ class MainActivity : AppCompatActivity() {
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Color.WHITE)
             setPadding(dp(20), dp(14), dp(20), dp(14))
-            background = ripplePill(accentColor, isDark, radiusDp = 16)
+            background = ripplePill(pal.accent, pal.isDark, radiusDp = 16)
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 handlePrimaryAction()
             }
         }
 
-        card.addView(onboardingTitle)
-        card.addView(onboardingSubtitle)
-        card.addView(primaryCta)
-        onboardingContainer.addView(card)
+        onboardingCard.addView(onboardingTitle)
+        onboardingCard.addView(onboardingSubtitle)
+        onboardingCard.addView(primaryCta)
+        onboardingContainer.addView(onboardingCard)
 
         webView = WebView(this).apply {
             visibility = View.GONE
-            setBackgroundColor(bgColor)
+            setBackgroundColor(pal.bg)
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             overScrollMode = View.OVER_SCROLL_NEVER
             settings.javaScriptEnabled = true
@@ -271,6 +349,9 @@ class MainActivity : AppCompatActivity() {
             addJavascriptInterface(I18nBridge(), "ShizuI18n")
             addJavascriptInterface(OverlayBridge(), "ShizuOverlay")
             addJavascriptInterface(ThemeBridge(), "ShizuTheme")
+            addJavascriptInterface(AuthBridge(), "ShizuAuth")
+            addJavascriptInterface(ClipboardBridge(), "ShizuClipboard")
+            addJavascriptInterface(BatteryBridge(), "ShizuBattery")
             webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(
                     webView: WebView?,
@@ -281,13 +362,14 @@ class MainActivity : AppCompatActivity() {
                     this@MainActivity.filePathCallback = filePathCallback
                     return try {
                         val intent = fileChooserParams?.createIntent()
-                            ?: android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
+                            ?: Intent(Intent.ACTION_GET_CONTENT).apply {
                                 type = "*/*"
-                                addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                                addCategory(Intent.CATEGORY_OPENABLE)
                             }
                         fileChooserLauncher.launch(intent)
                         true
                     } catch (_: Throwable) {
+                        this@MainActivity.filePathCallback?.onReceiveValue(null)
                         this@MainActivity.filePathCallback = null
                         false
                     }
@@ -298,8 +380,19 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
-                    val host = request?.url?.host ?: return true
-                    return host != "127.0.0.1" && host != "localhost"
+                    val uri = request?.url ?: return true
+                    val host = uri.host ?: return true
+                    if (host == "127.0.0.1" || host == "localhost") {
+                        return false
+                    }
+                    // Open external https/http links (e.g. GPU Driver Advisor GitHub releases) in system browser
+                    if (uri.scheme == "https" || uri.scheme == "http") {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    return true
                 }
 
                 override fun onReceivedError(
@@ -309,8 +402,11 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     if (request?.isForMainFrame == true && daemonRunning && webViewRetries < 5) {
                         webViewRetries++
+                        val url = "${ShizuRuntime.baseUrl(applicationContext)}/?embedded=1"
                         mainHandler.postDelayed({
-                            if (daemonRunning) view?.loadUrl("http://127.0.0.1:7878/?embedded=1")
+                            if (!isFinishing && !isDestroyed && daemonRunning) {
+                                view?.loadUrl(url)
+                            }
                         }, 500)
                     }
                 }
@@ -329,11 +425,10 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(rootLayout)
 
-        val savedTheme = getSharedPreferences("shizuboost_ui", MODE_PRIVATE).getString("theme", "auto") ?: "auto"
-        if (savedTheme != "auto") applyNativeTheme(savedTheme)
-
         bridge = ShizukuBridge {
-            runOnUiThread { refreshState() }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) refreshState()
+            }
         }
         bridge.register()
         refreshState()
@@ -360,6 +455,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
         bridge.unregister()
         ioExecutor.shutdownNow()
         try {
@@ -367,6 +464,15 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         super.onDestroy()
+    }
+
+    private fun syncRuntimeFromService(svc: IShizuBoostService) {
+        try {
+            val port = svc.webUiPort
+            val token = svc.sessionToken ?: ""
+            ShizuRuntime.save(applicationContext, port, token)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun handlePrimaryAction() {
@@ -398,7 +504,11 @@ class MainActivity : AppCompatActivity() {
                 } catch (t: Throwable) {
                     "ERR: ${t.message ?: "Shizuku IPC error"}"
                 }
+                if (res == "OK") {
+                    ShizuRuntime.clearToken(applicationContext)
+                }
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     busy = false
                     actionButton.isEnabled = true
                     primaryCta.isEnabled = true
@@ -421,11 +531,16 @@ class MainActivity : AppCompatActivity() {
                 val res = try {
                     val defaultConf = assets.open("app_profiles.conf").bufferedReader().use { it.readText() }
                     val gamelist = assets.open("gamelist.txt").bufferedReader().use { it.readText() }
-                    svc.startDaemon(nativePath, defaultConf, gamelist, false)
+                    val startRes = svc.startDaemon(nativePath, defaultConf, gamelist, false)
+                    if (startRes == "OK") {
+                        syncRuntimeFromService(svc)
+                    }
+                    startRes
                 } catch (t: Throwable) {
                     "ERR: ${t.message ?: "Shizuku IPC error"}"
                 }
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     busy = false
                     actionButton.isEnabled = true
                     primaryCta.isEnabled = true
@@ -459,6 +574,7 @@ class MainActivity : AppCompatActivity() {
                 ""
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 val editor = EditText(this).apply {
                     setText(currentConf)
                     textSize = 12f
@@ -478,6 +594,7 @@ class MainActivity : AppCompatActivity() {
                                 "ERR: ${t.message}"
                             }
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 val msg = if (res == "OK") {
                                     ShizuI18n.t(this, "toast_conf_saved")
                                 } else {
@@ -503,9 +620,10 @@ class MainActivity : AppCompatActivity() {
             val logs = try {
                 svc.readLogs()
             } catch (t: Throwable) {
-                "Ошибка чтения логов: ${t.message}"
+                "${ShizuI18n.t(this, "logs_err")}: ${t.message}"
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 val tv = TextView(this).apply {
                     text = logs
                     textSize = 11f
@@ -532,11 +650,16 @@ class MainActivity : AppCompatActivity() {
         }
         ioExecutor.execute {
             val running = try {
-                svc.isDaemonRunning()
+                val isUp = svc.isDaemonRunning()
+                if (isUp) {
+                    syncRuntimeFromService(svc)
+                }
+                isUp
             } catch (_: Throwable) {
                 false
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 daemonRunning = running
                 updateUi()
             }
@@ -545,10 +668,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUi() {
         if (busy) return
-        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        val accent = if (isDark) Color.parseColor("#0A84FF") else Color.parseColor("#0071E3")
-        val danger = if (isDark) Color.parseColor("#FF453A") else Color.parseColor("#FF3B30")
+        val pal = resolvePalette()
         val green = Color.parseColor("#30D158")
         val amber = Color.parseColor("#FF9F0A")
         val gray = Color.parseColor("#8E8E93")
@@ -564,7 +684,7 @@ class MainActivity : AppCompatActivity() {
                 statusDot.background = circleDrawable(amber)
                 statusPill.text = ShizuI18n.t(this, "shizuku_not_running")
                 actionButton.text = "Shizuku"
-                actionButton.background = ripplePill(accent, isDark)
+                actionButton.background = ripplePill(pal.accent, pal.isDark)
                 onboardingTitle.text = ShizuI18n.t(this, "shizuku_req_title")
                 onboardingSubtitle.text = ShizuI18n.t(this, "shizuku_req_sub")
                 primaryCta.text = ShizuI18n.t(this, "check_again")
@@ -574,7 +694,7 @@ class MainActivity : AppCompatActivity() {
                 statusDot.background = circleDrawable(amber)
                 statusPill.text = ShizuI18n.t(this, "need_perm")
                 actionButton.text = ShizuI18n.t(this, "allow")
-                actionButton.background = ripplePill(accent, isDark)
+                actionButton.background = ripplePill(pal.accent, pal.isDark)
                 onboardingTitle.text = ShizuI18n.t(this, "perm_title")
                 onboardingSubtitle.text = ShizuI18n.t(this, "perm_sub")
                 primaryCta.text = ShizuI18n.t(this, "req_perm")
@@ -584,14 +704,14 @@ class MainActivity : AppCompatActivity() {
                 statusDot.background = circleDrawable(green)
                 statusPill.text = ShizuI18n.t(this, "active_pill")
                 actionButton.text = ShizuI18n.t(this, "stop")
-                actionButton.background = ripplePill(danger, isDark)
+                actionButton.background = ripplePill(pal.danger, pal.isDark)
                 showWebView(true)
             }
             else -> {
                 statusDot.background = circleDrawable(gray)
                 statusPill.text = ShizuI18n.t(this, "stopped_pill")
                 actionButton.text = ShizuI18n.t(this@MainActivity, "start")
-                actionButton.background = ripplePill(accent, isDark)
+                actionButton.background = ripplePill(pal.accent, pal.isDark)
                 onboardingTitle.text = ShizuI18n.t(this, "ready_launch_title")
                 onboardingSubtitle.text = ShizuI18n.t(this, "ready_launch_sub")
                 primaryCta.text = ShizuI18n.t(this@MainActivity, "start_cta")
@@ -607,7 +727,8 @@ class MainActivity : AppCompatActivity() {
             if (!webViewLoaded) {
                 webViewLoaded = true
                 webViewRetries = 0
-                webView.loadUrl("http://127.0.0.1:7878/?embedded=1")
+                val url = "${ShizuRuntime.baseUrl(applicationContext)}/?embedded=1"
+                webView.loadUrl(url)
             }
         } else {
             webViewLoaded = false
@@ -633,58 +754,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    /**
-     * Exposes real human-readable app labels and Android CATEGORY_GAME flags from PackageManager
-     * to the local WebUI (127.0.0.1:7878) so the Games tab shows proper names and prioritizes games.
-     */
-
     private fun applyNativeTheme(theme: String) {
-        val sysDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        val effective = if (theme == "auto") (if (sysDark) "dark" else "light") else theme
-        val isDark = effective == "dark" || effective == "bubblegum"
-
-        val bgColor = when (effective) {
-            "bubblegum" -> Color.parseColor("#0D0911")
-            "dark" -> Color.parseColor("#080A0E")
-            else -> Color.parseColor("#F3F5F8")
-        }
-        val surfaceColor = when (effective) {
-            "bubblegum" -> Color.parseColor("#21182A")
-            "dark" -> Color.parseColor("#171D27")
-            else -> Color.parseColor("#E6ECF4")
-        }
-        val textColor = when (effective) {
-            "bubblegum" -> Color.parseColor("#FAF5F9")
-            "dark" -> Color.parseColor("#F1F5F9")
-            else -> Color.parseColor("#0F172A")
-        }
-        val subColor = when (effective) {
-            "bubblegum" -> Color.parseColor("#A58EB0")
-            "dark" -> Color.parseColor("#7E8B9E")
-            else -> Color.parseColor("#526075")
-        }
-        val accentColor = when (effective) {
-            "bubblegum" -> Color.parseColor("#F472B6")
-            "dark" -> Color.parseColor("#0EA5E9")
-            else -> Color.parseColor("#0284C7")
-        }
-
-        rootLayout.setBackgroundColor(bgColor)
-        webView.setBackgroundColor(bgColor)
+        val pal = resolvePalette(theme)
+        rootLayout.setBackgroundColor(pal.bg)
+        webView.setBackgroundColor(pal.bg)
         titleView.text = "SHIZUBOOST"
-        titleView.setTextColor(textColor)
-        statusPill.setTextColor(subColor)
-        configButton.setTextColor(textColor)
-        logsButton.setTextColor(textColor)
-        configButton.background = ripplePill(surfaceColor, isDark)
-        logsButton.background = ripplePill(surfaceColor, isDark)
-        if (!daemonRunning) {
-            actionButton.background = ripplePill(accentColor, isDark)
+        titleView.setTextColor(pal.text)
+        statusPill.setTextColor(pal.sub)
+        configButton.setTextColor(pal.text)
+        logsButton.setTextColor(pal.text)
+        configButton.background = ripplePill(pal.surface, pal.isDark)
+        logsButton.background = ripplePill(pal.surface, pal.isDark)
+        onboardingCard.background = GradientDrawable().apply {
+            setColor(pal.card)
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), pal.border)
         }
+        onboardingTitle.setTextColor(pal.text)
+        onboardingSubtitle.setTextColor(pal.sub)
+        primaryCta.background = ripplePill(pal.accent, pal.isDark, radiusDp = 16)
+        actionButton.background = ripplePill(if (daemonRunning) pal.danger else pal.accent, pal.isDark)
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = !isDark
-            isAppearanceLightNavigationBars = !isDark
+            isAppearanceLightStatusBars = !pal.isDark
+            isAppearanceLightNavigationBars = !pal.isDark
         }
     }
 
@@ -696,7 +788,63 @@ class MainActivity : AppCompatActivity() {
                 else -> "auto"
             }
             getSharedPreferences("shizuboost_ui", MODE_PRIVATE).edit().putString("theme", clean).apply()
-            mainHandler.post { applyNativeTheme(clean) }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) applyNativeTheme(clean)
+            }
+        }
+    }
+
+    private inner class AuthBridge {
+        @JavascriptInterface
+        fun getToken(): String = ShizuRuntime.getToken(applicationContext)
+    }
+
+    private inner class ClipboardBridge {
+        @JavascriptInterface
+        fun copy(text: String?): Boolean {
+            if (text == null) return false
+            return try {
+                val cm = getSystemService(ClipboardManager::class.java) ?: return false
+                cm.setPrimaryClip(ClipData.newPlainText("ShizuBoost Config", text))
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    private inner class BatteryBridge {
+        @JavascriptInterface
+        fun isIgnoringBatteryOptimizations(): Boolean {
+            return try {
+                val pm = getSystemService(PowerManager::class.java) ?: return true
+                pm.isIgnoringBatteryOptimizations(packageName)
+            } catch (_: Throwable) {
+                true
+            }
+        }
+
+        @JavascriptInterface
+        fun requestIgnoreBatteryOptimizations() {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val intents = listOf(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.zte.powersavemode",
+                            "com.zte.powersavemode.appsmartoptimizer.AppSmartOptimizeDetailActivity"
+                        )
+                    ),
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                )
+                for (intent in intents) {
+                    try {
+                        startActivity(intent)
+                        break
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
         }
     }
 
@@ -728,9 +876,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Exposes live zero-latency DynamicsProcessing Gaming Audio engine status & controls to WebUI.
-     */
     private inner class AudioBridge {
         @JavascriptInterface
         fun getPreset(): String {
@@ -752,6 +897,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setPreset(preset: String): Boolean {
+            if (preset != "off") {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) requestPostNotificationsIfNeeded()
+                }
+            }
             return try {
                 ShizuBoostAudioService.applyPreset(applicationContext, preset)
             } catch (_: Throwable) {
@@ -769,9 +919,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Exposes 4-language (RU / EN / ZH / HI) automatic & manual localization to the local WebUI.
-     */
     private inner class I18nBridge {
         @JavascriptInterface
         fun getLangSetting(): String = ShizuI18n.getSavedSetting(applicationContext)
@@ -782,13 +929,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setLang(lang: String) {
             ShizuI18n.setSavedSetting(applicationContext, lang)
-            runOnUiThread { updateUi() }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) updateUi()
+            }
         }
     }
 
-    /**
-     * Exposes RedMagic-style Crosshair & Floating Mini-HUD overlay controls to WebUI.
-     */
     private inner class OverlayBridge {
         @JavascriptInterface
         fun hasPermission(): Boolean = ShizuBoostOverlayService.canDraw(applicationContext)
@@ -796,8 +942,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestPermission() {
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 try {
-                    val i = android.content.Intent(
+                    val i = Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:$packageName")
                     )
@@ -819,6 +966,11 @@ class MainActivity : AppCompatActivity() {
             hud: Boolean,
             gameOnly: Boolean
         ): Boolean {
+            if (crosshair || hud) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) requestPostNotificationsIfNeeded()
+                }
+            }
             return ShizuBoostOverlayService.updateConfig(
                 applicationContext, crosshair, style, color, size, hud, gameOnly
             )
