@@ -3,6 +3,8 @@ name: Build ShizuBoost APK (Rust + Android + Shizuku)
 on:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
