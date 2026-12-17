@@ -76,6 +76,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var titleView: TextView
     private lateinit var statusDot: View
     private lateinit var statusPill: TextView
+    private lateinit var langButton: TextView
+    private lateinit var updateButton: TextView
     private lateinit var configButton: TextView
     private lateinit var logsButton: TextView
     private lateinit var actionButton: TextView
@@ -198,11 +200,12 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleView = TextView(this).apply {
-            text = "SHIZUBOOST"
-            textSize = 16.5f
-            letterSpacing = 0.08f
+            text = "SHIZUBOOST v${BuildConfig.VERSION_NAME}"
+            textSize = 15.5f
+            letterSpacing = 0.06f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(pal.text)
+            maxLines = 1
         }
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -222,6 +225,40 @@ class MainActivity : AppCompatActivity() {
         statusRow.addView(statusPill)
         titleBlock.addView(titleView)
         titleBlock.addView(statusRow)
+
+        langButton = TextView(this).apply {
+            text = ShizuI18n.resolveLang(this@MainActivity).uppercase()
+            textSize = 11.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(pal.accent)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = ripplePill(pal.surface, pal.isDark)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5) }
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                openLanguageDialog()
+            }
+        }
+
+        updateButton = TextView(this).apply {
+            text = "↻"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(pal.text)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = ripplePill(pal.surface, pal.isDark)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5) }
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                ShizuUpdater.checkForUpdates(this@MainActivity, manual = true)
+            }
+        }
 
         configButton = TextView(this).apply {
             text = ShizuI18n.t(this@MainActivity, "config")
@@ -271,6 +308,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         topBar.addView(titleBlock)
+        topBar.addView(langButton)
+        topBar.addView(updateButton)
         topBar.addView(configButton)
         topBar.addView(logsButton)
         topBar.addView(actionButton)
@@ -432,6 +471,11 @@ class MainActivity : AppCompatActivity() {
         }
         bridge.register()
         refreshState()
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                ShizuUpdater.checkForUpdates(this, manual = false)
+            }
+        }, 1800L)
     }
 
     override fun onPause() {
@@ -556,6 +600,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openLanguageDialog() {
+        val options = listOf(
+            "auto" to "Auto (System)",
+            "en" to "English",
+            "ru" to "Русский",
+            "es" to "Español",
+            "pt" to "Português",
+            "id" to "Bahasa Indonesia",
+            "tr" to "Türkçe",
+            "zh" to "简体中文",
+            "hi" to "हिन्दी"
+        )
+        val current = ShizuI18n.getSavedSetting(this)
+        val checkedIdx = options.indexOfFirst { it.first == current }.coerceAtLeast(0)
+        val labels = options.map { it.second }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Language / Язык")
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val chosen = options[which].first
+                ShizuI18n.setSavedSetting(this, chosen)
+                langButton.text = ShizuI18n.resolveLang(this).uppercase()
+                updateUi()
+                val resolved = ShizuI18n.resolveLang(this)
+                if (webViewLoaded) {
+                    webView.evaluateJavascript(
+                        "if (typeof changeLanguage === 'function') { changeLanguage('$resolved'); }",
+                        null
+                    )
+                }
+                dialog.dismiss()
+            }
+            .setNegativeButton(ShizuI18n.t(this, "close"), null)
+            .show()
+    }
+
     private fun openConfigDialog() {
         val svc = bridge.service
         if (svc == null) {
@@ -674,6 +754,7 @@ class MainActivity : AppCompatActivity() {
         val gray = Color.parseColor("#8E8E93")
         val hasService = bridge.service != null
 
+        langButton.text = ShizuI18n.resolveLang(this).uppercase()
         configButton.text = ShizuI18n.t(this, "config")
         logsButton.text = ShizuI18n.t(this, "logs")
         configButton.visibility = if (hasService) View.VISIBLE else View.GONE
