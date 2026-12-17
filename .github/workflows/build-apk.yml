@@ -98,14 +98,18 @@ jobs:
           ls -lh app/src/main/jniLibs/arm64-v8a/libshizuboost.so
 
       - name: Prepare optional release keystore
-        if: ${{ secrets.SIGNING_KEY_BASE64 != '' }}
         shell: bash
         env:
           SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
         run: |
           set -euo pipefail
-          echo "$SIGNING_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          if [[ -n "$SIGNING_KEY_BASE64" ]]; then
+            echo "$SIGNING_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "Persistent release keystore configured."
+          else
+            echo "No release keystore secret configured; using the Android debug signing key."
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
