@@ -29,7 +29,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.4.1-7C6EE6?style=flat-square" alt="Version 1.4.1">
+  <img src="https://img.shields.io/badge/version-1.4.2-7C6EE6?style=flat-square" alt="Version 1.4.2">
   <img src="https://img.shields.io/badge/platform-Android%2013%E2%80%9317-299D83?style=flat-square" alt="Android 13–17">
   <img src="https://img.shields.io/badge/architecture-ARM64-D18A42?style=flat-square" alt="ARM64">
   <img src="https://img.shields.io/badge/root-not%20required-299D83?style=flat-square" alt="Root not required">
@@ -147,7 +147,7 @@ The Rust daemon is designed to continue running after the main screen is closed,
 
 ## Project status
 
-**Current project version: 1.4.1**
+**Current project version: 1.4.2**
 
 ShizuBoost is intended for ARM64 Android devices. Validate device-dependent features on your own model and firmware. System controls can differ significantly between manufacturers, and some may be unavailable even when the Android version is supported.
 
