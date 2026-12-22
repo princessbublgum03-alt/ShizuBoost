@@ -688,7 +688,7 @@ fn parse_suspend_batch_output(
     let mut saw_any_state_line = false;
 
     for line in out.lines() {
-        let line_lc = line.to_lowercase();
+        let line_lc = line.trim().to_lowercase();
         if let Some(rest) = line_lc.strip_prefix("package ") {
             if let Some((pkg_part, state_part)) = rest.split_once(" new suspended state:") {
                 saw_any_state_line = true;
