@@ -26,6 +26,9 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.widget.TextView
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -157,18 +160,23 @@ class ShizuBoostOverlayService : Service() {
     private val hudPollRunnable = object : Runnable {
         override fun run() {
             if (!isRunning || !hudEnabled || !screenInteractive || (gameOnly && !inGameState)) return
+            val self = this
             if (!ioExecutor.isShutdown) {
                 try {
                     ioExecutor.execute {
                         val text = fetchHudText()
                         mainHandler.post {
-                            hudView?.text = text
+                            if (!isRunning || !hudEnabled || !screenInteractive || (gameOnly && !inGameState)) {
+                                return@post
+                            }
+                            hudView?.text = formatHudPill(text)
+                            mainHandler.removeCallbacks(self)
+                            mainHandler.postDelayed(self, 3000L)
                         }
                     }
                 } catch (_: Throwable) {
                 }
             }
-            mainHandler.postDelayed(this, 2000L)
         }
     }
 
@@ -414,15 +422,17 @@ class ShizuBoostOverlayService : Service() {
             if (hudView == null) {
                 val d = resources.displayMetrics.density
                 val tv = TextView(this).apply {
-                    text = "ShizuBoost"
+                    text = "● ShizuBoost"
                     textSize = 11f
+                    letterSpacing = 0.02f
                     setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                    setTextColor(Color.WHITE)
-                    setPadding((10 * d).toInt(), (5 * d).toInt(), (10 * d).toInt(), (5 * d).toInt())
+                    setTextColor(Color.parseColor("#F1F5F9"))
+                    setPadding((11 * d).toInt(), (5 * d).toInt(), (12 * d).toInt(), (5 * d).toInt())
+                    elevation = 6f * d
                     background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#CC1C1C1E"))
+                        setColor(Color.parseColor("#DC0E1218"))
                         cornerRadius = 999f
-                        setStroke((1 * d).toInt(), Color.parseColor("#44FFFFFF"))
+                        setStroke((1 * d).coerceAtLeast(1f).toInt(), Color.parseColor("#38FFFFFF"))
                     }
                 }
                 val params = WindowManager.LayoutParams(
@@ -549,7 +559,19 @@ class ShizuBoostOverlayService : Service() {
                 conn.disconnect()
             }
         } catch (_: Throwable) {
-            "ShizuBoost • Idle"
+            "Idle"
+        }
+    }
+
+    private fun formatHudPill(raw: String): CharSequence {
+        val dotColor = when {
+            raw.startsWith("Perf") -> Color.parseColor("#F59E0B")
+            raw.startsWith("Save") -> Color.parseColor("#10B981")
+            raw.startsWith("Bal") -> Color.parseColor("#38BDF8")
+            else -> Color.parseColor("#94A3B8")
+        }
+        return SpannableStringBuilder("● $raw").apply {
+            setSpan(ForegroundColorSpan(dotColor), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
 
@@ -574,6 +596,7 @@ class ShizuBoostOverlayService : Service() {
             color = Color.argb(180, 0, 0, 0)
             style = Paint.Style.FILL
         }
+        private val crossPaints = arrayOf(outlinePaint, fillPaint)
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -607,7 +630,7 @@ class ShizuBoostOverlayService : Service() {
                 else -> {
                     val gap = 3.5f * d * scale
                     val arm = 8.5f * d * scale
-                    for (p in arrayOf(outlinePaint, fillPaint)) {
+                    for (p in crossPaints) {
                         canvas.drawLine(cx - gap - arm, cy, cx - gap, cy, p)
                         canvas.drawLine(cx + gap, cy, cx + gap + arm, cy, p)
                         canvas.drawLine(cx, cy - gap - arm, cx, cy - gap, p)

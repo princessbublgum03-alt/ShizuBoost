@@ -152,6 +152,9 @@ impl DisplayController {
 
     /// Locks panel refresh rate to 60Hz for Powersaver / Battery Saver mode.
     pub fn lock_60hz(&mut self, dry_run: bool) {
+        if self.max_hz <= 60 {
+            return;
+        }
         self.capture_snapshot_if_needed();
         let peak_ok = settings_put("system", "peak_refresh_rate", "60.0", dry_run).is_ok();
         let _ = settings_put("system", "min_refresh_rate", "60.0", dry_run);

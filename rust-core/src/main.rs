@@ -299,17 +299,9 @@ fn main() {
 
 fn generate_session_token() -> String {
     let mut bytes = [0u8; 16];
-    let ok = fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !ok {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = process::id() as u128;
-        let mixed = nanos ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        bytes = mixed.to_le_bytes();
+    if let Err(e) = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
+        eprintln!("[error] Failed to read /dev/urandom for session token: {}", e);
+        process::exit(1);
     }
     let mut out = String::with_capacity(32);
     for b in bytes {
@@ -346,7 +338,13 @@ fn stop_running_daemon_by_pidfile(dry_run: bool) {
     };
     let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
     let cmd_str = String::from_utf8_lossy(&cmdline);
-    if !cmd_str.contains("shizuboost") {
+    let argv0 = cmd_str.split('\0').next().unwrap_or("");
+    let is_shizuboost = Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == "shizuboost" || n == "libshizuboost.so")
+        .unwrap_or(false);
+    if !is_shizuboost {
         return;
     }
     let pid_arg = pid.to_string();

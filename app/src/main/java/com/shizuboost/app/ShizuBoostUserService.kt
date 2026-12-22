@@ -29,7 +29,16 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
     }
 
     private fun isShizuBoostPid(pid: Int): Boolean {
-        return execShell("kill -0 $pid 2>/dev/null && grep -qa shizuboost /proc/$pid/cmdline 2>/dev/null") == 0
+        if (pid <= 1) return false
+        return try {
+            val cmdlineFile = File("/proc/$pid/cmdline")
+            if (!cmdlineFile.exists()) return false
+            val bytes = cmdlineFile.readBytes()
+            if (bytes.isEmpty()) return false
+            String(bytes, Charsets.UTF_8).contains("shizuboost")
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     override fun isDaemonRunning(): Boolean {
@@ -86,16 +95,23 @@ class ShizuBoostUserService : IShizuBoostService.Stub() {
                 return "ERR: Rust binary not found at $nativeBinaryPath"
             }
 
-            // Unlink previous binary inode first to prevent ETXTBSY
+            // Skip copying if the installed daemon binary matches the APK copy
             val dstBin = File(BIN_PATH)
-            if (dstBin.exists()) dstBin.delete()
-            srcBin.inputStream().use { input ->
-                dstBin.outputStream().use { output ->
-                    input.copyTo(output)
+            val needsCopy = !dstBin.exists() ||
+                dstBin.length() != srcBin.length() ||
+                dstBin.lastModified() < srcBin.lastModified()
+            if (needsCopy) {
+                // Unlink previous binary inode first to prevent ETXTBSY
+                if (dstBin.exists()) dstBin.delete()
+                srcBin.inputStream().use { input ->
+                    dstBin.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
                 }
+                dstBin.setLastModified(srcBin.lastModified())
+                dstBin.setExecutable(true, false)
+                execShell("chmod 755 '$BIN_PATH'")
             }
-            dstBin.setExecutable(true, false)
-            execShell("chmod 755 '$BIN_PATH'")
 
             val confFile = File(CONF_PATH)
             if (overwriteConfig || !confFile.exists()) {

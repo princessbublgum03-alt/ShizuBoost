@@ -15,9 +15,27 @@ use std::thread;
 use std::time::Duration;
 
 static CONFIG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_STATS_JSON: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn config_io_lock() -> &'static Mutex<()> {
     CONFIG_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn last_stats_cache() -> &'static Mutex<String> {
+    LAST_STATS_JSON.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 const MAX_CONCURRENT_CONNS: usize = 8;
@@ -45,8 +63,16 @@ pub fn spawn_webui_server(
 
     let active_conns = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for mut stream in listener.incoming().flatten() {
             if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable
+Content-Type: application/json
+Content-Length: 31
+Connection: close
+
+{"ok":false,"error":"busy_max"}",
+                );
                 drop(stream);
                 continue;
             }
@@ -1023,7 +1049,7 @@ fn has_valid_auth(req: &str, expected_token: Option<&str>) -> bool {
                 has_csrf = true;
             }
             if let Some(expected) = expected_token {
-                if key.eq_ignore_ascii_case("x-shizuboost-token") && val == expected {
+                if key.eq_ignore_ascii_case("x-shizuboost-token") && constant_time_eq(val, expected) {
                     token_ok = true;
                 }
             }
@@ -1092,11 +1118,30 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
         rules_count,
         frozen_count,
         freeze_exclude,
+        cached_telemetry,
     ) = {
-        let opt = match optimizer.lock() {
+        let opt = match optimizer.try_lock() {
             Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Ok(cached) = last_stats_cache().lock() {
+                    if !cached.is_empty() {
+                        return cached.clone();
+                    }
+                }
+                return r#"{"ok":false,"error":"busy"}"#.to_string();
+            }
             Err(_) => return r#"{"error":"lock"}"#.to_string(),
         };
+        let cached_telemetry = opt
+            .cached_telemetry_at
+            .filter(|ts| ts.elapsed() < Duration::from_secs(12))
+            .map(|_| {
+                (
+                    opt.cached_thermal_level,
+                    opt.cached_battery.clone(),
+                    opt.cached_battery_saver,
+                )
+            });
         let mode_str = match opt.mode {
             ProfileMode::Gaming => "Gaming",
             ProfileMode::Balanced => "Balanced",
@@ -1142,11 +1187,22 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
             opt.config.app_rules.len(),
             opt.freezer.frozen_count(),
             opt.config.freeze_exclude.clone(),
+            cached_telemetry,
         )
     }; // Mutex released here before slow dumpsys calls
 
-    let thermal = read_thermal_status().unwrap_or(0);
-    let bat = read_battery_telemetry();
+    let (thermal, bat, saver) = match cached_telemetry {
+        Some((t, b, s)) => (t.unwrap_or(0), b, s),
+        None => {
+            let t_opt = read_thermal_status();
+            let b_opt = read_battery_telemetry();
+            let s_val = is_battery_saver_enabled();
+            if let Ok(mut opt) = optimizer.try_lock() {
+                opt.update_telemetry_cache(t_opt, b_opt.clone(), s_val);
+            }
+            (t_opt.unwrap_or(0), b_opt, s_val)
+        }
+    };
     let (battery, temp_json, charging) = match bat {
         Some(b) => (
             b.level,
@@ -1157,7 +1213,6 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
         ),
         None => (0, "null".to_string(), false),
     };
-    let saver = is_battery_saver_enabled();
     let fps_json = last_fps.map(|f| f.to_string()).unwrap_or_else(|| "null".to_string());
     let jank_json = jank_pct.map(|j| format!("{:.1}", j)).unwrap_or_else(|| "null".to_string());
     let p95_json = p95_ms.map(|m| m.to_string()).unwrap_or_else(|| "null".to_string());
@@ -1173,7 +1228,7 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
             .join(",")
     );
 
-    format!(
+    let out = format!(
         r#"{{"pid":{},"mode":"{}","manual_override":{},"token_required":{},"auto_freeze_bg":{},"lite_mode":{},"dnd_on_game":{},"gms_gaming_idle":{},"oem_coop_mode":{},"snapdragon_game_driver":{},"is_qualcomm":{},"has_gpu_driver":{},"angle_supported":{},"renderer":"{}","thermal_guard":{},"disable_animations":{},"force_refresh_rate":{},"battery_saver_60hz":{},"temp_cutoff":{:.1},"thermal_backed_off":{},"thermal_stage":{},"fps":{},"jank_pct":{},"p95_ms":{},"frame_src":{},"active_pkg":"{}","privilege":"{}","soc_vendor":"{}","soc_model":"{}","gpu_model":"{}","topology":"{}","kernel":"{}","android":"{}","max_hz":{},"thermal_level":{},"thermal_label":"{}","battery":{},"temp_c":{},"charging":{},"battery_saver":{},"rules_count":{},"frozen_count":{},"freeze_exclude":{}}}"#,
         std::process::id(),
         escape_json(mode_str),
@@ -1218,7 +1273,11 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
         rules_count,
         frozen_count,
         freeze_exclude_json
-    )
+    );
+    if let Ok(mut cached) = last_stats_cache().lock() {
+        *cached = out.clone();
+    }
+    out
 }
 
 fn escape_json(s: &str) -> String {
@@ -1360,11 +1419,28 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     margin: 0;
     min-height: 100vh;
     min-height: 100dvh;
-    background: var(--bg);
+    background:
+      radial-gradient(ellipse 80% 45% at 15% -5%, rgba(2, 132, 199, 0.08), transparent 60%),
+      radial-gradient(ellipse 70% 40% at 88% 8%, rgba(5, 150, 105, 0.05), transparent 55%),
+      var(--bg);
     color: var(--text);
     font-family: var(--sans);
     -webkit-font-smoothing: antialiased;
-    padding: 12px clamp(12px, 3.5vw, 22px) 98px;
+    padding: 14px clamp(12px, 3.5vw, 22px) 104px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body {
+      background:
+        radial-gradient(ellipse 80% 45% at 15% -5%, rgba(56, 189, 248, 0.10), transparent 55%),
+        radial-gradient(ellipse 70% 40% at 88% 10%, rgba(16, 185, 129, 0.07), transparent 52%),
+        var(--bg);
+    }
+  }
+  :root[data-theme="dark"] body {
+    background:
+      radial-gradient(ellipse 80% 45% at 15% -5%, rgba(56, 189, 248, 0.10), transparent 55%),
+      radial-gradient(ellipse 70% 40% at 88% 10%, rgba(16, 185, 129, 0.07), transparent 52%),
+      var(--bg);
   }
   body.embedded { padding-top: 6px; }
   .wrap { max-width: 600px; margin: 0 auto; }
@@ -1389,8 +1465,16 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     padding: 5px 10px; border-radius: 8px;
     background: var(--card); border: 1px solid var(--hairline); color: var(--sub);
   }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--green); box-shadow: 0 0 9px var(--green);
+    animation: pulseDot 2.4s ease-in-out infinite;
+  }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 9px var(--amber); animation: none; }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.65; transform: scale(0.92); }
+  }
 
   /* Views */
   .view { display: none; animation: fadeIn 0.16s ease-out; }
@@ -1402,20 +1486,29 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     position: relative;
     background: var(--card);
     border: 1px solid var(--hairline);
-    border-radius: 16px;
-    padding: 18px 18px 16px;
-    box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-    margin-bottom: 12px;
+    border-radius: 20px;
+    padding: 20px 18px 18px;
+    box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    margin-bottom: 14px;
     overflow: hidden;
+    transition: border-color 0.3s ease, box-shadow 0.3s ease;
   }
   .hero::before {
     content: "";
-    position: absolute; top: 0; left: 0; right: 0; height: 2px;
-    background: linear-gradient(90deg, var(--accent), transparent 85%);
+    position: absolute; top: 0; left: 0; right: 0; height: 2.5px;
+    background: linear-gradient(90deg, var(--accent), transparent 88%);
     transition: background 0.35s ease;
+  }
+  .hero[data-mode="gaming"] {
+    border-color: rgba(245, 158, 11, 0.32);
+    box-shadow: var(--shadow), 0 0 0 1px rgba(245, 158, 11, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   }
   .hero[data-mode="gaming"]::before {
     background: linear-gradient(90deg, #f59e0b, #ef4444 65%, transparent);
+  }
+  .hero[data-mode="powersaver"] {
+    border-color: rgba(16, 185, 129, 0.30);
+    box-shadow: var(--shadow), 0 0 0 1px rgba(16, 185, 129, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   }
   .hero[data-mode="powersaver"]::before {
     background: linear-gradient(90deg, #10b981, #38bdf8 65%, transparent);
@@ -1436,7 +1529,19 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   .chip.ok { background: var(--green-soft); color: var(--green); border-color: rgba(16, 185, 129, 0.24); }
   .chip.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(245, 158, 11, 0.28); }
   .hero-mode {
-    font-size: 26px; font-weight: 800; letter-spacing: -0.025em; line-height: 1.1; margin: 0 0 4px;
+    font-size: 28px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.08; margin: 0 0 5px;
+  }
+  .hero[data-mode="gaming"] .hero-mode {
+    background: linear-gradient(90deg, #f59e0b, #ef4444);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .hero[data-mode="powersaver"] .hero-mode {
+    background: linear-gradient(90deg, #10b981, #38bdf8);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
   }
   .hero-sub {
     font-family: var(--mono); font-size: 12px; color: var(--sub);
@@ -1453,9 +1558,9 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   .seg-thumb {
     position: absolute; top: 3px; left: 3px; bottom: 3px;
     width: calc((100% - 6px) / 3);
-    border-radius: 8px; background: var(--card-solid);
+    border-radius: 9px; background: var(--card-solid);
     border: 1px solid var(--hairline-strong);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.06);
     transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
     pointer-events: none;
   }
@@ -1507,9 +1612,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
   .metric {
     background: var(--card); border: 1px solid var(--hairline);
-    border-radius: 14px; padding: 13px 14px; box-shadow: var(--shadow);
+    border-radius: 16px; padding: 14px 15px;
+    box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.04);
     contain: layout style;
+    transition: transform 0.16s ease, border-color 0.2s ease;
   }
+  .metric:active { transform: scale(0.985); }
   .metric-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; color: var(--sub); }
   .metric-label { font-family: var(--mono); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
   .metric-val {
@@ -1529,7 +1637,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   }
   .group {
     background: var(--card); border: 1px solid var(--hairline);
-    border-radius: 14px; overflow: hidden; box-shadow: var(--shadow);
+    border-radius: 16px; overflow: hidden;
+    box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.04);
     margin-bottom: 14px; contain: layout style;
   }
   .row {
@@ -1576,7 +1685,10 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     background: var(--surface); color: var(--text);
     font-family: var(--mono); font-size: 12.5px; outline: none;
   }
-  .add-row input:focus { border-color: var(--accent); }
+  .add-row input:focus, .tune-sel:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
   .quick-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 12px; }
   .q-chip {
     border: 1px solid var(--hairline); background: var(--card); color: var(--text);
@@ -1589,7 +1701,9 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     width: 28px; height: 28px; border-radius: 8px; border: 1px solid rgba(239, 68, 68, 0.25);
     background: var(--red-soft); color: var(--red);
     font-size: 15px; font-weight: 700; cursor: pointer; display: grid; place-items: center;
+    transition: transform 0.14s ease, background 0.15s ease;
   }
+  .rm-btn:active { transform: scale(0.92); }
   .game-card {
     padding: 13px 15px;
     content-visibility: auto;
@@ -1616,10 +1730,10 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     transform: translateX(-50%);
     width: min(calc(100% - 24px), 560px);
     display: grid; grid-template-columns: repeat(3, 1fr);
-    padding: 5px; border-radius: 16px;
+    padding: 6px; border-radius: 20px;
     background: var(--nav-bg);
     border: 1px solid var(--hairline-strong);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.06);
     backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
     z-index: 20;
   }
@@ -1630,10 +1744,14 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     font-size: 10.5px; font-weight: 700; letter-spacing: 0.02em; cursor: pointer;
     transition: all 0.18s ease;
   }
+  .tab-btn:active { transform: scale(0.95); }
   .tab-btn.active { background: var(--accent-soft); color: var(--accent); }
+  .tab-btn.active svg { transform: translateY(-1px); }
+  .tab-btn svg { transition: transform 0.18s ease; }
   .tab-btn.active::after {
-    content: ""; position: absolute; top: 0; left: 28%; right: 28%; height: 2px;
+    content: ""; position: absolute; top: 0; left: 30%; right: 30%; height: 2.5px;
     border-radius: 99px; background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
   }
 
   /* Toast */
@@ -1643,7 +1761,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     background: var(--card-solid); color: var(--text);
     border: 1px solid var(--hairline-strong);
     font-size: 12.5px; font-weight: 600; padding: 9px 15px; border-radius: 10px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
     transition: all 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); z-index: 30;
     white-space: nowrap; max-width: calc(100vw - 32px); overflow: hidden; text-overflow: ellipsis;
   }
@@ -1654,7 +1773,23 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     color: var(--text); border-radius: 9px; padding: 9px 4px;
     font-size: 11.5px; font-weight: 700; cursor: pointer; transition: all .15s ease; text-align: center;
   }
-  .audio-btn.active { background: var(--accent); border-color: var(--accent); color: #080a0e; }
+  .audio-btn.active { background: var(--accent); border-color: var(--accent); color: #ffffff; box-shadow: 0 4px 12px var(--accent-soft); }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .audio-btn.active { color: #080a0e; }
+  }
+  :root[data-theme="dark"] .audio-btn.active,
+  :root[data-theme="bubblegum"] .audio-btn.active { color: #080a0e; }
+  button:focus-visible, select:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
 
   @media (max-width: 380px) {
     .grid { gap: 8px; }

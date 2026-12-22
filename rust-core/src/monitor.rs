@@ -181,6 +181,9 @@ pub fn run_daemon(
                 }
                 Ok(DaemonEvent::ForegroundApp(pkg)) => {
                     if !is_transient_overlay(&pkg) {
+                        if awaiting_unlock && is_device_locked() {
+                            continue;
+                        }
                         awaiting_unlock = false;
                         if debounce_ms == 0 {
                             if let Ok(mut opt) = optimizer.lock() {
@@ -259,9 +262,37 @@ pub fn run_daemon(
                                                 new_cfg.app_rules.len(),
                                                 debounce_ms
                                             );
+                                            let prev_active_pkg = opt.snapshot.active_package.clone();
+                                            let prev_profile = prev_active_pkg
+                                                .as_deref()
+                                                .and_then(|p| opt.config.app_rules.get(p))
+                                                .map(|r| r.profile);
                                             opt.config = new_cfg;
                                             opt.sync_snapdragon_game_driver_pool();
                                             opt.sync_angle_driver_pool();
+                                            if opt.screen_on && !opt.manual_override {
+                                                if let Some(ref active_pkg) = prev_active_pkg {
+                                                    let new_profile = opt
+                                                        .config
+                                                        .app_rules
+                                                        .get(active_pkg)
+                                                        .map(|r| r.profile);
+                                                    if new_profile != prev_profile {
+                                                        println!(
+                                                            "[config] Active rule changed for {} ({:?} -> {:?}), re-applying",
+                                                            active_pkg, prev_profile, new_profile
+                                                        );
+                                                        if prev_profile == Some(ProfileMode::Gaming)
+                                                            || prev_profile == Some(ProfileMode::Powersaver)
+                                                        {
+                                                            opt.apply_balanced();
+                                                        } else {
+                                                            opt.snapshot.active_package = None;
+                                                        }
+                                                        apply_rule_for_package(&mut opt, active_pkg);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -311,10 +342,14 @@ fn run_periodic_guards(opt: &mut Optimizer) {
         return;
     }
     let bat = read_battery_telemetry();
+    let thermal = read_thermal_status();
+    let saver_on = is_battery_saver_enabled();
+    let bat_temp = bat.as_ref().and_then(|b| b.temp_c);
+    let bat_level = bat.as_ref().map(|b| b.level);
+    opt.update_telemetry_cache(thermal, bat, saver_on);
 
     if opt.mode == ProfileMode::Gaming {
-        let thermal = read_thermal_status();
-        opt.handle_thermal_guard(thermal, bat.and_then(|b| b.temp_c));
+        opt.handle_thermal_guard(thermal, bat_temp);
         opt.refresh_gfxinfo_telemetry();
         return;
     }
@@ -323,9 +358,8 @@ fn run_periodic_guards(opt: &mut Optimizer) {
         return;
     }
 
-    let saver_on = is_battery_saver_enabled();
-    let low_bat = bat
-        .map(|b| b.level <= opt.config.powersaver_battery_pct)
+    let low_bat = bat_level
+        .map(|lvl| lvl <= opt.config.powersaver_battery_pct)
         .unwrap_or(false);
 
     if saver_on || low_bat {

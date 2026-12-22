@@ -212,19 +212,35 @@ object ShizuUpdater {
             .show()
 
         executor.execute {
+            var conn: HttpURLConnection? = null
+            var targetFile: File? = null
             try {
-                val updatesDir = File(activity.cacheDir, "updates").apply { mkdirs() }
-                val targetFile = File(updatesDir, info.apkName)
-                val conn = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
+                val updatesDir = File(activity.cacheDir, "updates").apply {
+                    mkdirs()
+                    listFiles()?.forEach { f ->
+                        if (f.isFile && f.name.endsWith(".apk", ignoreCase = true)) {
+                            f.delete()
+                        }
+                    }
+                }
+                val safeName = File(info.apkName).name.ifBlank { "ShizuBoost-${info.version}.apk" }
+                val dest = File(updatesDir, safeName)
+                targetFile = dest
+                conn = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = true
                     connectTimeout = 15000
                     readTimeout = 30000
                     setRequestProperty("User-Agent", "ShizuBoost/${BuildConfig.VERSION_NAME}")
                 }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code")
+                }
                 val total = conn.contentLengthLong
                 var downloaded = 0L
+                var lastPct = -1
                 conn.inputStream.use { input ->
-                    FileOutputStream(targetFile).use { output ->
+                    FileOutputStream(dest).use { output ->
                         val buf = ByteArray(16 * 1024)
                         while (true) {
                             val n = input.read(buf)
@@ -233,29 +249,35 @@ object ShizuUpdater {
                             downloaded += n
                             if (total > 0) {
                                 val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                                activity.runOnUiThread {
-                                    progress.progress = pct
-                                    status.text = "$pct%"
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    activity.runOnUiThread {
+                                        if (!activity.isFinishing && !activity.isDestroyed) {
+                                            progress.progress = pct
+                                            status.text = "$pct%"
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                conn.disconnect()
-
                 activity.runOnUiThread {
-                    dialog.dismiss()
                     if (!activity.isFinishing && !activity.isDestroyed) {
-                        installApk(activity, targetFile)
+                        runCatching { dialog.dismiss() }
+                        installApk(activity, dest)
                     }
                 }
             } catch (_: Throwable) {
+                targetFile?.delete()
                 activity.runOnUiThread {
-                    dialog.dismiss()
                     if (!activity.isFinishing && !activity.isDestroyed) {
+                        runCatching { dialog.dismiss() }
                         Toast.makeText(activity, msgError(activity), Toast.LENGTH_LONG).show()
                     }
                 }
+            } finally {
+                conn?.disconnect()
             }
         }
     }

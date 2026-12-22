@@ -5,6 +5,7 @@ use std::path::Path;
 
 const STATE_FILE: &str = "/data/local/tmp/shizuboost/frozen_state.txt";
 const STATE_TMP: &str = "/data/local/tmp/shizuboost/frozen_state.txt.tmp";
+const STATE_LOCK_FILE: &str = "/data/local/tmp/shizuboost/frozen_state.lock";
 const MAX_AUTO_FREEZE_PER_SESSION: usize = 25;
 
 /// Hail-inspired non-destructive app freezer for Shizuku (UID 2000, Android 13-17).
@@ -145,13 +146,7 @@ impl AppFreezer {
 
         match run_cmd("pm", &["suspend", "--user", "0", pkg], dry_run) {
             Ok(out) => {
-                let lc = out.to_lowercase();
-                if !dry_run
-                    && (lc.contains("could not")
-                        || lc.contains("failed")
-                        || lc.contains("error")
-                        || lc.contains("exception"))
-                {
+                if !dry_run && !is_suspend_state_ok(&out, pkg, true) {
                     println!("[warn] pm suspend rejected {}: {}", pkg, out);
                     return false;
                 }
@@ -181,12 +176,22 @@ impl AppFreezer {
         }
     }
 
-    pub fn unfreeze_pkg(&mut self, pkg: &str, dry_run: bool) {
-        let _ = run_cmd("pm", &["unsuspend", "--user", "0", pkg], dry_run);
+    pub fn unfreeze_pkg(&mut self, pkg: &str, dry_run: bool) -> bool {
+        let ok = match run_cmd("pm", &["unsuspend", "--user", "0", pkg], dry_run) {
+            Ok(out) => dry_run || is_suspend_state_ok(&out, pkg, false),
+            Err(e) => {
+                println!("[warn] Could not unsuspend {}: {}", pkg, e);
+                false
+            }
+        };
+        if !ok {
+            return false;
+        }
         rollback_appops(pkg, dry_run);
         self.frozen_pkgs.remove(pkg);
         merge_remove_state_file(pkg, dry_run);
         println!("[freeze] Unsuspended {}", pkg);
+        true
     }
 
     pub fn freeze_list(&mut self, pkgs: &[String], active_game: Option<&str>, dry_run: bool) {
@@ -206,10 +211,36 @@ impl AppFreezer {
         gaming_pkgs: &HashSet<String>,
         dry_run: bool,
     ) {
+        self.auto_freeze_background_with_running(
+            active_game,
+            extra_freeze,
+            exclude,
+            gaming_pkgs,
+            None,
+            dry_run,
+        );
+    }
+
+    pub fn auto_freeze_background_with_running(
+        &mut self,
+        active_game: Option<&str>,
+        extra_freeze: &[String],
+        exclude: &[String],
+        gaming_pkgs: &HashSet<String>,
+        pre_running: Option<&[String]>,
+        dry_run: bool,
+    ) {
         let exclude_set: HashSet<&str> = exclude.iter().map(String::as_str).collect();
         let extra_set: HashSet<&str> = extra_freeze.iter().map(String::as_str).collect();
         let dynamic_safe = detect_dynamic_protected_pkgs(dry_run);
-        let running = Self::discover_running_third_party_pkgs(dry_run);
+        let owned_running;
+        let running: &[String] = match pre_running {
+            Some(list) => list,
+            None => {
+                owned_running = Self::discover_running_third_party_pkgs(dry_run);
+                &owned_running
+            }
+        };
         let running_set: HashSet<&str> = running.iter().map(String::as_str).collect();
         let mut candidates: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -219,7 +250,7 @@ impl AppFreezer {
                 candidates.push(pkg.clone());
             }
         }
-        for pkg in &running {
+        for pkg in running {
             if gaming_pkgs.contains(pkg) {
                 continue;
             }
@@ -261,36 +292,22 @@ impl AppFreezer {
             suspend_args.push(pkg.as_str());
         }
 
-        let batch_ok = match run_cmd("pm", &suspend_args, dry_run) {
-            Ok(out) => {
-                let lc = out.to_lowercase();
-                dry_run
-                    || !(lc.contains("could not")
-                        || lc.contains("failed")
-                        || lc.contains("error")
-                        || lc.contains("exception"))
-            }
-            Err(_) => false,
-        };
-
         let mut succeeded: Vec<String> = Vec::new();
-        if batch_ok {
-            succeeded = batch;
-        } else {
-            for pkg in batch {
-                match run_cmd("pm", &["suspend", "--user", "0", &pkg], dry_run) {
-                    Ok(out) => {
-                        let lc = out.to_lowercase();
-                        if dry_run
-                            || !(lc.contains("could not")
-                                || lc.contains("failed")
-                                || lc.contains("error")
-                                || lc.contains("exception"))
-                        {
+        match run_cmd("pm", &suspend_args, dry_run) {
+            Ok(out) => {
+                if dry_run {
+                    succeeded = batch;
+                } else {
+                    succeeded = parse_suspend_batch_output(&out, &batch, true);
+                }
+            }
+            Err(_) => {
+                for pkg in batch {
+                    if let Ok(out) = run_cmd("pm", &["suspend", "--user", "0", &pkg], dry_run) {
+                        if dry_run || is_suspend_state_ok(&out, &pkg, true) {
                             succeeded.push(pkg);
                         }
                     }
-                    Err(_) => {}
                 }
             }
         }
@@ -326,33 +343,66 @@ impl AppFreezer {
         if self.frozen_pkgs.is_empty() {
             return;
         }
-        let list: Vec<String> = self.frozen_pkgs.drain().collect();
+        let list: Vec<String> = self.frozen_pkgs.iter().cloned().collect();
         let mut args: Vec<&str> = Vec::with_capacity(list.len() + 3);
         args.extend_from_slice(&["unsuspend", "--user", "0"]);
         for pkg in &list {
             args.push(pkg.as_str());
         }
-        if run_cmd("pm", &args, dry_run).is_err() {
-            for pkg in &list {
-                let _ = run_cmd("pm", &["unsuspend", "--user", "0", pkg], dry_run);
+        let succeeded: Vec<String> = match run_cmd("pm", &args, dry_run) {
+            Ok(out) => {
+                if dry_run {
+                    list.clone()
+                } else {
+                    parse_suspend_batch_output(&out, &list, false)
+                }
             }
-        }
-        for pkg in &list {
+            Err(_) => {
+                let mut ok_list = Vec::new();
+                for pkg in &list {
+                    if let Ok(out) = run_cmd("pm", &["unsuspend", "--user", "0", pkg], dry_run) {
+                        if dry_run || is_suspend_state_ok(&out, pkg, false) {
+                            ok_list.push(pkg.clone());
+                        }
+                    }
+                }
+                ok_list
+            }
+        };
+        for pkg in &succeeded {
             rollback_appops(pkg, dry_run);
+            self.frozen_pkgs.remove(pkg);
         }
-        merge_remove_many_state_file(&list, dry_run);
-        println!("[freeze] Unsuspended {} app(s) (batched)", list.len());
+        if !succeeded.is_empty() {
+            merge_remove_many_state_file(&succeeded, dry_run);
+            println!(
+                "[freeze] Unsuspended {}/{} app(s) (batched)",
+                succeeded.len(),
+                list.len()
+            );
+        }
+        if succeeded.len() < list.len() {
+            println!(
+                "[warn] {} app(s) could not be unsuspended and remain tracked for retry",
+                list.len() - succeeded.len()
+            );
+        }
     }
 
     pub fn recover_leftover_frozen(&mut self, dry_run: bool) {
-        let mut to_unfreeze: HashSet<String> = self.frozen_pkgs.clone();
-        to_unfreeze.extend(read_state_file());
-        let count = to_unfreeze.len();
-        for pkg in to_unfreeze {
-            self.unfreeze_pkg(&pkg, dry_run);
+        let before = self.frozen_pkgs.len();
+        self.frozen_pkgs.extend(read_state_file());
+        let count = self.frozen_pkgs.len();
+        if count == 0 {
+            return;
         }
-        if count > 0 {
-            println!("[freeze] Recovered and unsuspended {} app(s)", count);
+        self.unfreeze_all(dry_run);
+        let recovered = count.saturating_sub(self.frozen_pkgs.len());
+        if recovered > 0 || before > 0 {
+            println!(
+                "[freeze] Recovered and unsuspended {}/{} app(s)",
+                recovered, count
+            );
         }
     }
 
@@ -516,40 +566,183 @@ fn write_state_file(set: &HashSet<String>, dry_run: bool) {
     }
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+#[cfg(unix)]
+const LOCK_EX: i32 = 2;
+#[cfg(unix)]
+const LOCK_UN: i32 = 8;
+
+/// Serializes read-modify-write access to `frozen_state.txt` across CLI & daemon processes.
+fn with_state_lock<F: FnOnce()>(f: F) {
+    if let Some(parent) = Path::new(STATE_LOCK_FILE).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(STATE_LOCK_FILE)
+        .ok();
+    #[cfg(unix)]
+    if let Some(ref file) = lock_file {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_EX);
+        }
+    }
+    f();
+    #[cfg(unix)]
+    if let Some(ref file) = lock_file {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
 fn merge_add_state_file(pkg: &str, dry_run: bool) {
     if dry_run {
         return;
     }
-    let mut set = read_state_file();
-    set.insert(pkg.to_string());
-    write_state_file(&set, false);
+    with_state_lock(|| {
+        let mut set = read_state_file();
+        set.insert(pkg.to_string());
+        write_state_file(&set, false);
+    });
 }
 
 fn merge_add_many_state_file(pkgs: &HashSet<String>, dry_run: bool) {
     if dry_run {
         return;
     }
-    let mut set = read_state_file();
-    set.extend(pkgs.iter().cloned());
-    write_state_file(&set, false);
+    with_state_lock(|| {
+        let mut set = read_state_file();
+        set.extend(pkgs.iter().cloned());
+        write_state_file(&set, false);
+    });
 }
 
 fn merge_remove_state_file(pkg: &str, dry_run: bool) {
     if dry_run {
         return;
     }
-    let mut set = read_state_file();
-    set.remove(pkg);
-    write_state_file(&set, false);
+    with_state_lock(|| {
+        let mut set = read_state_file();
+        set.remove(pkg);
+        write_state_file(&set, false);
+    });
 }
 
 fn merge_remove_many_state_file(pkgs: &[String], dry_run: bool) {
     if dry_run {
         return;
     }
-    let mut set = read_state_file();
-    for pkg in pkgs {
-        set.remove(pkg);
+    with_state_lock(|| {
+        let mut set = read_state_file();
+        for pkg in pkgs {
+            set.remove(pkg);
+        }
+        write_state_file(&set, false);
+    });
+}
+
+fn has_suspend_error_text(lc: &str) -> bool {
+    lc.contains("could not")
+        || lc.contains("failed")
+        || lc.contains("error")
+        || lc.contains("exception")
+}
+
+/// Parses `pm suspend` / `pm unsuspend` output for a single package.
+fn is_suspend_state_ok(out: &str, pkg: &str, expected_suspended: bool) -> bool {
+    let lc = out.to_lowercase();
+    if has_suspend_error_text(&lc) {
+        return false;
     }
-    write_state_file(&set, false);
+    let want_str = if expected_suspended { "true" } else { "false" };
+    let mut saw_state_line = false;
+    for line in lc.lines() {
+        if line.contains("new suspended state:") {
+            saw_state_line = true;
+            if line.contains(&pkg.to_lowercase()) && line.ends_with(want_str) {
+                return true;
+            }
+        }
+    }
+    !saw_state_line
+}
+
+/// Parses batched `pm suspend` / `pm unsuspend` output and returns only packages whose
+/// reported state actually transitioned to `expected_suspended`.
+fn parse_suspend_batch_output(
+    out: &str,
+    requested: &[String],
+    expected_suspended: bool,
+) -> Vec<String> {
+    let lc = out.to_lowercase();
+    let want_str = if expected_suspended { "true" } else { "false" };
+    let mut confirmed: HashSet<String> = HashSet::new();
+    let mut saw_any_state_line = false;
+
+    for line in out.lines() {
+        let line_lc = line.to_lowercase();
+        if let Some(rest) = line_lc.strip_prefix("package ") {
+            if let Some((pkg_part, state_part)) = rest.split_once(" new suspended state:") {
+                saw_any_state_line = true;
+                let pkg_name = pkg_part.trim();
+                let state = state_part.trim();
+                if state == want_str {
+                    confirmed.insert(pkg_name.to_string());
+                }
+            }
+        }
+    }
+
+    if saw_any_state_line {
+        requested
+            .iter()
+            .filter(|p| confirmed.contains(&p.to_lowercase()))
+            .cloned()
+            .collect()
+    } else if has_suspend_error_text(&lc) {
+        Vec::new()
+    } else {
+        requested.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mixed_batch_suspend_output() {
+        let out = "Package com.example.a new suspended state: true
+                   Package com.example.b new suspended state: false
+                   Package com.example.c new suspended state: true
+";
+        let req = vec![
+            "com.example.a".to_string(),
+            "com.example.b".to_string(),
+            "com.example.c".to_string(),
+        ];
+        assert_eq!(
+            parse_suspend_batch_output(out, &req, true),
+            vec!["com.example.a".to_string(), "com.example.c".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_batch_unsuspend_output() {
+        let out = "Package com.example.a new suspended state: false
+";
+        let req = vec!["com.example.a".to_string(), "com.example.b".to_string()];
+        assert_eq!(
+            parse_suspend_batch_output(out, &req, false),
+            vec!["com.example.a".to_string()]
+        );
+    }
 }

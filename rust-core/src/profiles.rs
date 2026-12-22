@@ -3,14 +3,14 @@ use crate::display::DisplayController;
 use crate::freezer::AppFreezer;
 use crate::notify;
 use crate::shell::{run_cmd, setprop, settings_delete, settings_get, settings_put};
-use crate::soc::{DeviceInfo, SocVendor};
+use crate::soc::{BatteryTelemetry, DeviceInfo, SocVendor};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::{mpsc, OnceLock};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 static ART_COMPILE_TX: OnceLock<mpsc::Sender<(String, u32, bool)>> = OnceLock::new();
 
@@ -19,14 +19,17 @@ fn enqueue_art_compile(pkg: String, api: u32, dry_run: bool) {
         let (tx, rx) = mpsc::channel::<(String, u32, bool)>();
         thread::spawn(move || {
             for (target, sdk, dry) in rx {
+                let mut full_compiled = false;
                 if sdk >= 34 {
                     if run_cmd(
                         "cmd",
                         &["package", "compile", "-m", "speed-profile", "--full", &target],
                         dry,
                     )
-                    .is_err()
+                    .is_ok()
                     {
+                        full_compiled = true;
+                    } else {
                         let _ = run_cmd(
                             "cmd",
                             &["package", "compile", "-m", "speed-profile", &target],
@@ -45,19 +48,21 @@ fn enqueue_art_compile(pkg: String, api: u32, dry_run: bool) {
                         dry,
                     );
                 }
-                // Secondary DEX compilation (Unity/Unreal plugin & dynamic dex modules)
-                let _ = run_cmd(
-                    "cmd",
-                    &[
-                        "package",
-                        "compile",
-                        "-m",
-                        "speed-profile",
-                        "--secondary-dex",
-                        &target,
-                    ],
-                    dry,
-                );
+                // Secondary DEX compilation (only needed when `--full` did not already run)
+                if !full_compiled {
+                    let _ = run_cmd(
+                        "cmd",
+                        &[
+                            "package",
+                            "compile",
+                            "-m",
+                            "speed-profile",
+                            "--secondary-dex",
+                            &target,
+                        ],
+                        dry,
+                    );
+                }
                 // Freshly installed games have no .prof yet and stay `verify`/`run-from-apk`;
                 // upgrade them to `speed` on this single background worker so cold-launch & glue code compile.
                 let needs_speed = if dry {
@@ -143,6 +148,10 @@ pub struct Optimizer {
     pub manual_override: bool,
     pub last_self_write_mtime: Option<SystemTime>,
     pub session_token: Option<String>,
+    pub cached_thermal_level: Option<u32>,
+    pub cached_battery: Option<BatteryTelemetry>,
+    pub cached_battery_saver: bool,
+    pub cached_telemetry_at: Option<Instant>,
 }
 
 impl Optimizer {
@@ -166,7 +175,23 @@ impl Optimizer {
             manual_override: false,
             last_self_write_mtime: None,
             session_token: None,
+            cached_thermal_level: None,
+            cached_battery: None,
+            cached_battery_saver: false,
+            cached_telemetry_at: None,
         }
+    }
+
+    pub fn update_telemetry_cache(
+        &mut self,
+        thermal: Option<u32>,
+        bat: Option<BatteryTelemetry>,
+        saver: bool,
+    ) {
+        self.cached_thermal_level = thermal;
+        self.cached_battery = bat;
+        self.cached_battery_saver = saver;
+        self.cached_telemetry_at = Some(Instant::now());
     }
 
     /// Applies process-launch graphics hints ONCE at daemon startup (before games launch),
@@ -393,6 +418,8 @@ impl Optimizer {
                     added
                 );
             }
+        } else {
+            restore_driver_opt_in_from_backup(self.dry_run);
         }
     }
 
@@ -537,6 +564,7 @@ impl Optimizer {
 
         self.mode = ProfileMode::Gaming;
         self.thermal_backed_off = false;
+        self.thermal_stage = 0;
         self.snapshot.active_rule_lite = is_lite;
         self.snapshot.active_package = package.map(str::to_string);
 
@@ -671,8 +699,22 @@ impl Optimizer {
             let _ = settings_put("secure", "long_press_timeout", "250", self.dry_run);
         }
 
-        // 8b. Soft RAM trim (`RUNNING_LOW`) for background third-party apps to reduce GC/allocation stutters
-        trim_background_apps_memory(package, &self.config.freeze_exclude, self.dry_run);
+        // Scan running third-party apps once for both soft RAM trim and auto-freeze
+        let running_third_party = if self.dry_run {
+            Vec::new()
+        } else {
+            AppFreezer::discover_running_third_party_pkgs(false)
+        };
+
+        // 8b. Soft RAM trim (`RUNNING_LOW`) only when auto-freeze is off (avoid trimming apps about to be force-stopped)
+        if !self.config.auto_freeze_bg {
+            trim_background_apps_memory(
+                package,
+                &self.config.freeze_exclude,
+                &running_third_party,
+                self.dry_run,
+            );
+        }
 
         // 8c. Smart RAM reclaim: only run `am kill-all` when available RAM is actually low
         // (< 1536 MB or < 25% of total) to avoid cold-restart CPU stutters on high-RAM phones.
@@ -697,8 +739,14 @@ impl Optimizer {
                 .filter(|(_, r)| r.profile == ProfileMode::Gaming)
                 .map(|(k, _)| k.clone())
                 .collect();
-            self.freezer
-                .auto_freeze_background(package, &extra, &exclude, &gaming_pkgs, self.dry_run);
+            self.freezer.auto_freeze_background_with_running(
+                package,
+                &extra,
+                &exclude,
+                &gaming_pkgs,
+                Some(&running_third_party),
+                self.dry_run,
+            );
         } else if !self.config.freeze_during_game.is_empty() {
             let to_freeze = self.config.freeze_during_game.clone();
             self.freezer.freeze_list(&to_freeze, package, self.dry_run);
@@ -797,6 +845,15 @@ impl Optimizer {
             if api >= 31 {
                 let _ = run_cmd("cmd", &["game", "mode", "standard", &pkg], self.dry_run);
             }
+        }
+        if self.snapshot.long_press_captured {
+            restore_opt_setting(
+                "secure",
+                "long_press_timeout",
+                self.snapshot.long_press_timeout.take(),
+                self.dry_run,
+            );
+            self.snapshot.long_press_captured = false;
         }
     }
 
@@ -1282,12 +1339,16 @@ fn restore_angle_from_backup(dry_run: bool) {
 
 /// Sends a non-destructive `RUNNING_LOW` memory trim hint to up to 8 running background
 /// third-party apps before launching a game so caches release smoothly without cold-kill stutters.
-fn trim_background_apps_memory(active_game: Option<&str>, exclude: &[String], dry_run: bool) {
+fn trim_background_apps_memory(
+    active_game: Option<&str>,
+    exclude: &[String],
+    running: &[String],
+    dry_run: bool,
+) {
     if dry_run {
         return;
     }
     let exclude_set: HashSet<&str> = exclude.iter().map(String::as_str).collect();
-    let running = AppFreezer::discover_running_third_party_pkgs(false);
     let mut trimmed = 0usize;
     for pkg in running {
         if trimmed >= 8 {
@@ -1308,22 +1369,34 @@ fn trim_background_apps_memory(active_game: Option<&str>, exclude: &[String], dr
 /// Returns `Some((avg_fps, jank_pct, p95_ms))` when >= 5 valid consecutive frames are present.
 fn probe_surfaceflinger_latency(pkg: &str) -> Option<(u32, f32, u32)> {
     let layers_out = run_cmd("dumpsys", &["SurfaceFlinger", "--list"], false).ok()?;
-    let mut best_layer: Option<String> = None;
+    let mut primary_layers: Vec<String> = Vec::new();
+    let mut fallback_layers: Vec<String> = Vec::new();
     for line in layers_out.lines() {
         let l = line.trim();
         if !l.contains(pkg) {
             continue;
         }
         if l.contains("SurfaceView") || l.contains("BLAST") {
-            best_layer = Some(l.to_string());
-            break;
-        }
-        if best_layer.is_none() {
-            best_layer = Some(l.to_string());
+            if !l.starts_with("Background for ") {
+                primary_layers.push(l.to_string());
+            } else {
+                fallback_layers.push(l.to_string());
+            }
+        } else {
+            fallback_layers.push(l.to_string());
         }
     }
-    let layer = best_layer?;
-    let latency_out = run_cmd("dumpsys", &["SurfaceFlinger", "--latency", &layer], false).ok()?;
+    primary_layers.extend(fallback_layers);
+    for layer in primary_layers.into_iter().take(6) {
+        if let Some(res) = probe_single_sf_layer(&layer) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+fn probe_single_sf_layer(layer: &str) -> Option<(u32, f32, u32)> {
+    let latency_out = run_cmd("dumpsys", &["SurfaceFlinger", "--latency", layer], false).ok()?;
     let mut lines = latency_out.lines();
     let refresh_ns = lines.next()?.trim().parse::<u64>().ok()?;
     if refresh_ns == 0 {

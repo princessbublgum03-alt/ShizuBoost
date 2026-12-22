@@ -839,7 +839,7 @@ class MainActivity : AppCompatActivity() {
         val pal = resolvePalette(theme)
         rootLayout.setBackgroundColor(pal.bg)
         webView.setBackgroundColor(pal.bg)
-        titleView.text = "SHIZUBOOST"
+        titleView.text = "SHIZUBOOST v${BuildConfig.VERSION_NAME}"
         titleView.setTextColor(pal.text)
         statusPill.setTextColor(pal.sub)
         configButton.setTextColor(pal.text)
@@ -848,7 +848,7 @@ class MainActivity : AppCompatActivity() {
         logsButton.background = ripplePill(pal.surface, pal.isDark)
         onboardingCard.background = GradientDrawable().apply {
             setColor(pal.card)
-            cornerRadius = dp(16).toFloat()
+            cornerRadius = dp(20).toFloat()
             setStroke(dp(1), pal.border)
         }
         onboardingTitle.setTextColor(pal.text)
@@ -909,19 +909,16 @@ class MainActivity : AppCompatActivity() {
         fun requestIgnoreBatteryOptimizations() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val intents = listOf(
-                    Intent().setComponent(
-                        ComponentName(
-                            "com.zte.powersavemode",
-                            "com.zte.powersavemode.appsmartoptimizer.AppSmartOptimizeDetailActivity"
-                        )
-                    ),
-                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                )
-                for (intent in intents) {
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Throwable) {
                     try {
-                        startActivity(intent)
-                        break
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
                     } catch (_: Throwable) {
                     }
                 }
@@ -929,9 +926,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Volatile private var cachedAppMetaJson: String = ""
+    @Volatile private var cachedAppMetaAt: Long = 0L
+
     private inner class AppMetaBridge {
         @JavascriptInterface
         fun getAppMetaJson(): String {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val prev = cachedAppMetaJson
+            if (prev.isNotEmpty() && now - cachedAppMetaAt < 60_000L) {
+                return prev
+            }
             return try {
                 val pm = packageManager
                 val apps = pm.getInstalledApplications(0)
@@ -950,9 +955,12 @@ class MainActivity : AppCompatActivity() {
                     item.put("game", isGame)
                     out.put(pkg, item)
                 }
-                out.toString()
+                val serialized = out.toString()
+                cachedAppMetaJson = serialized
+                cachedAppMetaAt = now
+                serialized
             } catch (_: Throwable) {
-                "{}"
+                prev.ifEmpty { "{}" }
             }
         }
     }
