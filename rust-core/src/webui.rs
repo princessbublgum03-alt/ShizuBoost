@@ -597,7 +597,6 @@ fn tune_game_rule(
     }
     true
 }
-
 fn remove_game_rule(
     optimizer: &Arc<Mutex<Optimizer>>,
     config_path: Option<&Path>,
@@ -1197,8 +1196,7 @@ pub fn build_stats_json(optimizer: &Arc<Mutex<Optimizer>>) -> String {
             }
             (t_opt.unwrap_or(0), b_opt, s_val)
         }
-    };
-    let (battery, temp_json, charging) = match bat {
+    };    let (battery, temp_json, charging) = match bat {
         Some(b) => (
             b.level,
             b.temp_c
@@ -1279,8 +1277,8 @@ fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\\' => out.push_str("\\\"),
-            '"' => out.push_str("\\""),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -1797,8 +1795,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   :root[data-theme="bubblegum"] {
     --bg: #0d0911;
     --card: #16101c;
-    --card-solid: #1b1422;
-    --surface: #21182a;
+    --card-solid: #1b1422;    --surface: #21182a;
     --surface-hover: #2a1f36;
     --hairline: #2e223a;
     --hairline-strong: #3f2f4f;
@@ -2397,8 +2394,7 @@ function renderDriverAdvisor(gpuModel, socVendor, socModel) {
   const titleEl = document.getElementById('adv-gpu-title');
   const subEl = document.getElementById('adv-gpu-sub');
   const tierEl = document.getElementById('adv-tier-chip');
-  const listEl = document.getElementById('adv-driver-list');
-  if (!titleEl || !listEl) return;
+  const listEl = document.getElementById('adv-driver-list');  if (!titleEl || !listEl) return;
 
   const g = (gpuModel || '').toLowerCase();
   const v = (socVendor || '').toLowerCase();
@@ -2997,8 +2993,7 @@ function debouncedRenderGamesUI() {
 }
 
 const _tempHistory = [];
-function pushTempSample(tempC) {
-  const rd = document.getElementById('spark-readout');
+function pushTempSample(tempC) {  const rd = document.getElementById('spark-readout');
   const line = document.getElementById('spark-line');
   const area = document.getElementById('spark-area');
   if (tempC === null || tempC === undefined || isNaN(Number(tempC))) {
