@@ -66,7 +66,7 @@ pub fn spawn_webui_server(
         for mut stream in listener.incoming().flatten() {
             if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
                 let _ = stream.write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\\"ok\\":false,\\"error\\":\\"busy_max\\"}",
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"busy_max\"}",
                 );
                 drop(stream);
                 continue;
@@ -1279,8 +1279,8 @@ fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\"),
+            '"' => out.push_str("\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
